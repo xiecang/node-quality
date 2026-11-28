@@ -55,6 +55,14 @@
 ## 4. 证据复用与独立服务解锁检测
 
 - **AI 阶段下载证据复用**：当 `Plan.GeneralEvidence` 提供同一节点、同一内核版本、同一 `WorkerID`/`Environment` 且 `EvaluationRevision` 匹配的新鲜 `general` 通过报告时，`ai` 评估会直接复用其下载指标与出口 IP 结果（标记 `general_reused = true`，保留原始 `general_measured_at` 时钟），仅重新执行健康检查与三路长连接压测。
+- **多源出口 IP 质量与画像检测（`IPChecks` / `IPResult`）**：
+  - 单次 `Plan` 最多配置 3 个出口 IP 检测源（`MaxIPChecks = 3`），通过结构化 `IPCheck`（兼容旧版 `IPProviders`）内置 7 种适配器枚举（`IPProviderKind`）：
+    - 零 Key 代理出口源：`ippure`（`fraudScore` + `isResidential` + `isBroadcast` 原生/广播）、`proxycheck`（代理/VPN/Tor + `risk`）、`ip-api`（`proxy`/`hosting`/`mobile`）、`ipinfo`（免费地理/ASN，付费 Core 标志自动解析）
+    - 可选 Key 直连源：`ipapi-is`、`scamalytics`（含 Key 或 `Direct = true` 时强制绕过代理节点直连，且 Key 绝不序列化至 JSON 或 `CheckRevision`）
+    - 自定义扩展源：`json`（通用 JSON 契约）
+  - 强类型枚举字段：`kind`（`IPProviderKind`）、`network_type`（`IPNetworkType`：`residential`/`mobile`/`isp`/`business`/`hosting`/`proxy`/`vpn`/`tor`/`abuser`）、`failure_code`（`IPFailureCode`：`timeout`/`network`/`rate_limited`/`challenge`/`http_error`/`invalid_response`/`missing_exit_ip`/`missing_api_key`/`exit_ip_mismatch`/`conflict`/`cache_save_failed`）。
+  - 指标字段：`risk_score`（0–100 风险分，越高越危险）、`reputation`（0–100 纯净度分，越高越干净）、`native`（原生 `true` / 广播 `false`）、`confidence`（0–1 信号置信度）。
+  - `IPChecks` / `ExitIPURL` 与核心 `PlanRevision` 解耦，增删改 IP 检测源不会使已有的 `general` 下载或 `ai` 长连接证据失效。
 - **独立服务解锁检测（`services`）**：
   - 单次 `Plan` 最多配置 20 项 `ServiceCheck`，每节点默认 4 路并发执行；每项拥有独立的 `CheckRevision`，增删服务检查不会使已有的 `general` 下载或 `ai` 长连接证据失效。
   - 支持全部 17 种内置 `kind`：

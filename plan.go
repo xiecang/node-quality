@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -18,11 +19,23 @@ import (
 const (
 	MetricVersion    = 2
 	MaxServiceChecks = 20
+	MaxIPChecks      = 3
 )
 
 type ServiceCheck struct {
 	Kind string `json:"kind" yaml:"kind"`
 	URL  string `json:"url,omitempty" yaml:"url,omitempty"`
+}
+
+// IPCheck configures one egress IP intelligence provider.
+// When APIKey or APIKeyEnv is set (or Direct is true), queries bypass the proxy
+// node and execute directly so credentials never traverse untrusted proxies.
+type IPCheck struct {
+	Kind      IPProviderKind `json:"kind,omitempty" yaml:"kind,omitempty"`
+	URL       string         `json:"url,omitempty" yaml:"url,omitempty"`
+	APIKey    string         `json:"-" yaml:"api_key,omitempty"`
+	APIKeyEnv string         `json:"api_key_env,omitempty" yaml:"api_key_env,omitempty"`
+	Direct    bool           `json:"direct,omitempty" yaml:"direct,omitempty"`
 }
 
 type AIPlan struct {
@@ -64,6 +77,8 @@ type Plan struct {
 	LivenessConcurrency int                                                       `json:"liveness_concurrency" yaml:"liveness_concurrency"`
 	AI                  AIPlan                                                    `json:"ai" yaml:"ai"`
 	IPProviders         map[string]string                                         `json:"ip_providers,omitempty" yaml:"ip_providers"`
+	IPChecks            map[string]IPCheck                                        `json:"ip_checks,omitempty" yaml:"ip_checks"`
+	DirectHTTPClient    *http.Client                                              `json:"-" yaml:"-"`
 	ProbeTLSConfig      *tls.Config                                               `json:"-" yaml:"-"`
 	WorkerID            string                                                    `json:"worker_id" yaml:"worker_id"`
 	Environment         string                                                    `json:"environment" yaml:"environment"`
@@ -137,8 +152,8 @@ func ValidatePlan(plan Plan) error {
 	if plan.Profile == "availability" {
 		return nil
 	}
-	if len(plan.IPProviders) > 3 {
-		return errors.New("at most three IP providers per plan")
+	if err := validateIPChecks(plan); err != nil {
+		return err
 	}
 	if plan.DownloadBytes <= 0 || plan.DownloadBytes > 256<<20 || plan.DownloadConcurrency < 1 || plan.DownloadConcurrency > 32 || plan.SampleWindow <= 0 || plan.SampleWindow > time.Minute {
 		return errors.New("invalid download limits")
@@ -147,6 +162,123 @@ func ValidatePlan(plan Plan) error {
 		return errors.New("invalid AI limits")
 	}
 	return nil
+}
+
+func isValidEnvVarName(name string) bool {
+	if name == "" || len(name) > 128 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		letter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		digit := c >= '0' && c <= '9'
+		if i == 0 && !letter {
+			return false
+		}
+		if i > 0 && !letter && !digit {
+			return false
+		}
+	}
+	return true
+}
+
+func effectiveIPChecks(plan Plan) map[string]IPCheck {
+	if len(plan.IPChecks) == 0 && len(plan.IPProviders) == 0 {
+		return nil
+	}
+	merged := make(map[string]IPCheck, len(plan.IPChecks)+len(plan.IPProviders))
+	for name, rawURL := range plan.IPProviders {
+		merged[name] = IPCheck{
+			Kind: inferIPProviderKind(rawURL),
+			URL:  rawURL,
+		}
+	}
+	for name, check := range plan.IPChecks {
+		if check.Kind == "" {
+			if check.URL != "" {
+				check.Kind = inferIPProviderKind(check.URL)
+			} else if inferred, ok := ParseIPProviderKind(name); ok {
+				check.Kind = inferred
+			}
+		}
+		merged[name] = check
+	}
+	return merged
+}
+
+func validateIPChecks(plan Plan) error {
+	merged := effectiveIPChecks(plan)
+	if len(merged) > MaxIPChecks {
+		return errors.New("at most three IP providers per plan")
+	}
+	names := make(map[string]bool, len(merged))
+	for name, check := range merged {
+		lower := strings.ToLower(strings.TrimSpace(name))
+		if name == "" || len(name) > 64 || names[lower] {
+			return errors.New("duplicate or invalid IP provider ID")
+		}
+		names[lower] = true
+		spec, ok := lookupIPProviderSpec(check.Kind)
+		if !ok {
+			return errors.New("unsupported IP provider kind")
+		}
+		if check.APIKeyEnv != "" && !isValidEnvVarName(check.APIKeyEnv) {
+			return errors.New("invalid IP provider api_key_env")
+		}
+		if check.Direct && check.URL == "" && spec.DirectDefaultURL == "" && !strings.Contains(spec.DefaultURL, "{ip}") {
+			return errors.New("IP provider does not support direct mode without an explicit {ip} URL")
+		}
+		if check.URL == "" {
+			if spec.RequireURL {
+				return errors.New("invalid IP provider URL")
+			}
+			continue
+		}
+		sanitized := strings.ReplaceAll(check.URL, "{ip}", "8.8.8.8")
+		u, err := url.Parse(sanitized)
+		if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+			return errors.New("invalid IP provider URL")
+		}
+	}
+	return nil
+}
+
+func effectiveIPCheckDirect(check IPCheck, spec ipProviderSpec) bool {
+	hasKeyRef := strings.TrimSpace(check.APIKey) != "" || strings.TrimSpace(check.APIKeyEnv) != ""
+	return check.Direct || spec.ForceDirect || (hasKeyRef && spec.ForceDirectWithKey)
+}
+
+// IPCheckRevision computes a compact revision hash for one IPCheck definition
+// (excluding secret API keys) so IP cache entries automatically rotate on
+// adapter or endpoint changes.
+func IPCheckRevision(check IPCheck) string {
+	kind := check.Kind
+	if kind == "" {
+		kind = inferIPProviderKind(check.URL)
+	}
+	spec, ok := lookupIPProviderSpec(kind)
+	version := "v2"
+	direct := check.Direct || check.APIKey != "" || check.APIKeyEnv != ""
+	effectiveURL := strings.TrimSpace(check.URL)
+	if ok {
+		if spec.Version != "" {
+			version = spec.Version
+		}
+		direct = effectiveIPCheckDirect(check, spec)
+		if effectiveURL == "" {
+			if direct && spec.DirectDefaultURL != "" {
+				effectiveURL = spec.DirectDefaultURL
+			} else {
+				effectiveURL = spec.DefaultURL
+			}
+		}
+	}
+	mode := "proxy"
+	if direct {
+		mode = "direct"
+	}
+	sum := sha256.Sum256([]byte("ip-check-" + version + "\x00" + string(kind) + "\x00" + effectiveURL + "\x00" + mode))
+	return hex.EncodeToString(sum[:8])
 }
 
 func validateServiceChecks(plan Plan) error {
@@ -206,8 +338,6 @@ func PlanRevision(p Plan) string {
 		DownloadBytes                              int64
 		DownloadConcurrency                        int
 		SampleWindow, ProbeTimeout, StreamDuration time.Duration
-		ExitIPURL                                  string
-		IPProviders                                map[string]string
 	}{
 		MetricVersion,
 		p.Core,
@@ -218,8 +348,6 @@ func PlanRevision(p Plan) string {
 		p.SampleWindow,
 		p.ProbeTimeout,
 		0,
-		p.ExitIPURL,
-		p.IPProviders,
 	}
 	if p.Profile == "ai" {
 		input.StreamDuration = p.AI.Duration

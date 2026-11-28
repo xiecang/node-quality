@@ -1,6 +1,7 @@
 package nodequality
 
 import (
+	"strings"
 	"time"
 
 	"github.com/xiecang/node-quality/v2/engine"
@@ -48,20 +49,189 @@ type ServiceResult struct {
 	Detail        string    `json:"detail,omitempty"`
 }
 
+type IPProviderKind string
+
+const (
+	IPProviderJSON        IPProviderKind = "json"
+	IPProviderIPInfo      IPProviderKind = "ipinfo"
+	IPProviderIPAPI       IPProviderKind = "ip-api"
+	IPProviderIPPure      IPProviderKind = "ippure"
+	IPProviderProxyCheck  IPProviderKind = "proxycheck"
+	IPProviderIPAPIIs     IPProviderKind = "ipapi-is"
+	IPProviderScamalytics IPProviderKind = "scamalytics"
+)
+
+// Valid reports whether k is a supported built-in IP intelligence adapter kind.
+func (k IPProviderKind) Valid() bool {
+	_, ok := ipProviderRegistry[k]
+	return ok
+}
+
+// ParseIPProviderKind normalizes and validates a string provider kind identifier.
+func ParseIPProviderKind(raw string) (IPProviderKind, bool) {
+	k := IPProviderKind(strings.ToLower(strings.TrimSpace(raw)))
+	return k, k.Valid()
+}
+
+type IPNetworkType string
+
+const (
+	IPNetworkUnknown     IPNetworkType = ""
+	IPNetworkResidential IPNetworkType = "residential"
+	IPNetworkMobile      IPNetworkType = "mobile"
+	IPNetworkISP         IPNetworkType = "isp"
+	IPNetworkBusiness    IPNetworkType = "business"
+	IPNetworkHosting     IPNetworkType = "hosting"
+	IPNetworkProxy       IPNetworkType = "proxy"
+	IPNetworkVPN         IPNetworkType = "vpn"
+	IPNetworkTor         IPNetworkType = "tor"
+	IPNetworkAbuser      IPNetworkType = "abuser"
+)
+
+// IPNetworkTypes returns all canonical non-empty IPNetworkType enum values.
+func IPNetworkTypes() []IPNetworkType {
+	return []IPNetworkType{
+		IPNetworkResidential,
+		IPNetworkMobile,
+		IPNetworkISP,
+		IPNetworkBusiness,
+		IPNetworkHosting,
+		IPNetworkProxy,
+		IPNetworkVPN,
+		IPNetworkTor,
+		IPNetworkAbuser,
+	}
+}
+
+// Valid reports whether t is empty or a canonical IP network classification.
+func (t IPNetworkType) Valid() bool {
+	switch t {
+	case IPNetworkUnknown, IPNetworkResidential, IPNetworkMobile, IPNetworkISP,
+		IPNetworkBusiness, IPNetworkHosting, IPNetworkProxy, IPNetworkVPN,
+		IPNetworkTor, IPNetworkAbuser:
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeIPNetworkType maps provider-specific labels into the canonical IPNetworkType enum.
+func NormalizeIPNetworkType(raw string) IPNetworkType {
+	text := strings.ToLower(strings.TrimSpace(raw))
+	if text == "" {
+		return IPNetworkUnknown
+	}
+	switch text {
+	case "residential", "home", "consumer", "fixed line isp":
+		return IPNetworkResidential
+	case "mobile", "cellular", "wireless":
+		return IPNetworkMobile
+	case "isp":
+		return IPNetworkISP
+	case "business", "corporate", "company", "education", "government", "banking", "commercial":
+		return IPNetworkBusiness
+	case "hosting", "datacenter", "data center", "dch", "idc", "server", "cloud", "cdn":
+		return IPNetworkHosting
+	case "proxy", "pub", "public proxy", "open proxy", "web", "web proxy", "socks", "socks4", "socks5", "http", "https", "residential proxy":
+		return IPNetworkProxy
+	case "vpn":
+		return IPNetworkVPN
+	case "tor", "onion":
+		return IPNetworkTor
+	case "abuser", "compromised server", "bot", "spam", "blacklisted", "malware", "inference engine":
+		return IPNetworkAbuser
+	}
+	switch {
+	case strings.Contains(text, "tor"):
+		return IPNetworkTor
+	case strings.Contains(text, "vpn"):
+		return IPNetworkVPN
+	case strings.Contains(text, "proxy") || strings.Contains(text, "socks"):
+		return IPNetworkProxy
+	case strings.Contains(text, "abuser") || strings.Contains(text, "compromised") || strings.Contains(text, "blacklist"):
+		return IPNetworkAbuser
+	case strings.Contains(text, "hosting") || strings.Contains(text, "datacenter") || strings.Contains(text, "data center") || strings.Contains(text, "dch"):
+		return IPNetworkHosting
+	case strings.Contains(text, "mobile") || strings.Contains(text, "cellular"):
+		return IPNetworkMobile
+	case strings.Contains(text, "residential"):
+		return IPNetworkResidential
+	case strings.Contains(text, "business") || strings.Contains(text, "corporate"):
+		return IPNetworkBusiness
+	case strings.Contains(text, "isp"):
+		return IPNetworkISP
+	default:
+		return IPNetworkUnknown
+	}
+}
+
+type IPFailureCode string
+
+const (
+	IPFailureNone            IPFailureCode = ""
+	IPFailureUnconfigured    IPFailureCode = "unconfigured"
+	IPFailureMissingExitIP   IPFailureCode = "missing_exit_ip"
+	IPFailureMissingAPIKey   IPFailureCode = "missing_api_key"
+	IPFailureTimeout         IPFailureCode = "timeout"
+	IPFailureNetwork         IPFailureCode = "network"
+	IPFailureRateLimited     IPFailureCode = "rate_limited"
+	IPFailureChallenge       IPFailureCode = "challenge"
+	IPFailureHTTPError       IPFailureCode = "http_error"
+	IPFailureInvalidResponse IPFailureCode = "invalid_response"
+	IPFailureExitIPMismatch  IPFailureCode = "exit_ip_mismatch"
+	IPFailureConflict        IPFailureCode = "conflict"
+	IPFailureCacheSave       IPFailureCode = "cache_save_failed"
+)
+
+// IPFailureCodes returns all canonical non-empty IPFailureCode enum values.
+func IPFailureCodes() []IPFailureCode {
+	return []IPFailureCode{
+		IPFailureUnconfigured,
+		IPFailureMissingExitIP,
+		IPFailureMissingAPIKey,
+		IPFailureTimeout,
+		IPFailureNetwork,
+		IPFailureRateLimited,
+		IPFailureChallenge,
+		IPFailureHTTPError,
+		IPFailureInvalidResponse,
+		IPFailureExitIPMismatch,
+		IPFailureConflict,
+		IPFailureCacheSave,
+	}
+}
+
+// Valid reports whether c is empty or a canonical bounded IP probe failure code.
+func (c IPFailureCode) Valid() bool {
+	switch c {
+	case IPFailureNone, IPFailureUnconfigured, IPFailureMissingExitIP, IPFailureMissingAPIKey,
+		IPFailureTimeout, IPFailureNetwork, IPFailureRateLimited, IPFailureChallenge,
+		IPFailureHTTPError, IPFailureInvalidResponse, IPFailureExitIPMismatch,
+		IPFailureConflict, IPFailureCacheSave:
+		return true
+	default:
+		return false
+	}
+}
+
 type IPResult struct {
-	Conflict      bool      `json:"conflict,omitempty"`
-	CheckRevision string    `json:"check_revision,omitempty"`
-	IP            string    `json:"ip,omitempty"`
-	Family        int       `json:"family,omitempty"`
-	Provider      string    `json:"provider"`
-	Status        Status    `json:"status"`
-	MeasuredAt    time.Time `json:"measured_at"`
-	ExpiresAt     time.Time `json:"expires_at"`
-	Country       string    `json:"country,omitempty"`
-	ASN           string    `json:"asn,omitempty"`
-	NetworkType   string    `json:"network_type,omitempty"`
-	Reputation    *float64  `json:"reputation,omitempty"`
-	Confidence    float64   `json:"confidence,omitempty"`
+	Conflict      bool           `json:"conflict,omitempty"`
+	CheckRevision string         `json:"check_revision,omitempty"`
+	IP            string         `json:"ip,omitempty"`
+	Family        int            `json:"family,omitempty"`
+	Provider      string         `json:"provider"`
+	Kind          IPProviderKind `json:"kind,omitempty"`
+	Status        Status         `json:"status"`
+	FailureCode   IPFailureCode  `json:"failure_code,omitempty"`
+	MeasuredAt    time.Time      `json:"measured_at"`
+	ExpiresAt     time.Time      `json:"expires_at"`
+	Country       string         `json:"country,omitempty"`
+	ASN           string         `json:"asn,omitempty"`
+	NetworkType   IPNetworkType  `json:"network_type,omitempty"`
+	RiskScore     *float64       `json:"risk_score,omitempty"`
+	Native        *bool          `json:"native,omitempty"`
+	Reputation    *float64       `json:"reputation,omitempty"`
+	Confidence    float64        `json:"confidence,omitempty"`
 }
 
 type Metrics struct {

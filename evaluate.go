@@ -506,7 +506,7 @@ func evaluateNodeWithControl(ctx context.Context, node codec.Node, dial engine.D
 	report.Status = Pass
 	report.GeneralStatus = Pass
 	report.FreshUntil = report.GeneralMeasuredAt.Add(24 * time.Hour)
-	if downloadReused && len(reusedReport.IP) > 0 {
+	if downloadReused && reusableIPResults(reusedReport.IP, plan, time.Now()) {
 		report.IP = append([]IPResult(nil), reusedReport.IP...)
 	} else {
 		report.IP = queryIP(ctx, client, plan)
@@ -570,7 +570,7 @@ func reusableGeneral(node codec.Node, plan Plan) (Report, bool) {
 	if !ok {
 		return Report{}, false
 	}
-	remaining := plan.AI.Duration + 20*time.Second + time.Duration(len(plan.IPProviders)+1)*plan.ProbeTimeout
+	remaining := plan.AI.Duration + 20*time.Second + time.Duration(len(effectiveIPChecks(plan))+1)*plan.ProbeTimeout
 	if plan.Profile != "ai" || r.Profile != "general" || r.NodeKey != node.Key || r.Core != plan.Core || r.WorkerID != plan.WorkerID || r.Environment != plan.Environment || r.Status != Pass || r.InfrastructureFailure || r.GeneralMeasuredAt.IsZero() || !time.Now().Add(remaining).Before(r.FreshUntil) || !time.Now().Before(r.GeneralMeasuredAt.Add(24*time.Hour)) {
 		return Report{}, false
 	}
