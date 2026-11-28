@@ -406,4 +406,21 @@ func TestEvaluateDownloadHealthToleranceAndHTTPHandler(t *testing.T) {
 	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "exit.invalid") || !strings.Contains(rec.Body.String(), "good.invalid") {
 		t.Fatalf("ServerHandler /api/v2/convert failed: status=%d body=%s", rec.Code, rec.Body.String())
 	}
+
+	// Verify ServerHandler /api/v2/convert supports hide expression and base64 format.
+	hideReq := httptest.NewRequest(http.MethodPost, "/api/v2/convert?format=clash-yaml&hide="+url.QueryEscape(`has("entry")`), bytes.NewBufferString(yamlSrc))
+	hideReq.Header.Set("Authorization", "Bearer secret")
+	hideRec := httptest.NewRecorder()
+	api.ServeHTTP(hideRec, hideReq)
+	if hideRec.Code != http.StatusOK || !strings.Contains(hideRec.Body.String(), "hidden: true") || !strings.Contains(hideRec.Body.String(), "exit.invalid") {
+		t.Fatalf("ServerHandler /api/v2/convert hide failed: status=%d body=%s", hideRec.Code, hideRec.Body.String())
+	}
+
+	b64Req := httptest.NewRequest(http.MethodPost, "/api/v2/convert?format=base64&filter="+url.QueryEscape(`has("good")`), bytes.NewBufferString(yamlSrc))
+	b64Req.Header.Set("Authorization", "Bearer secret")
+	b64Rec := httptest.NewRecorder()
+	api.ServeHTTP(b64Rec, b64Req)
+	if b64Rec.Code != http.StatusOK || len(bytes.TrimSpace(b64Rec.Body.Bytes())) == 0 || strings.Contains(b64Rec.Body.String(), "http://") {
+		t.Fatalf("ServerHandler /api/v2/convert base64 failed: status=%d body=%s", b64Rec.Code, b64Rec.Body.String())
+	}
 }

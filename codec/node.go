@@ -17,7 +17,10 @@ const (
 	ClashYAML   Format = "clash-yaml"
 	SingBoxJSON Format = "sing-box-json"
 	URI         Format = "uri"
+	Base64URI   Format = "base64"
 )
+
+var emptyStringSlice = []string{}
 
 // Node represents a normalized proxy configuration and its resolved dependency chain.
 // Format-specific raw fields remain preserved in Config for lossless export, while
@@ -77,6 +80,11 @@ func newNodeOwned(config map[string]any, format Format) (Node, error) {
 				config["type"] = "hysteria"
 			}
 		}
+		if config["type"] == "ss" {
+			if cipher, ok := config["cipher"].(string); ok {
+				config["cipher"] = normalizeSSCipher(cipher)
+			}
+		}
 		if config["type"] == "wireguard" {
 			if peers, ok := config["peers"].([]any); ok {
 				for _, raw := range peers {
@@ -88,6 +96,10 @@ func newNodeOwned(config map[string]any, format Format) (Node, error) {
 					}
 				}
 			}
+		}
+	} else if format == SingBoxJSON && config["type"] == "shadowsocks" {
+		if method, ok := config["method"].(string); ok {
+			config["method"] = normalizeSSCipher(method)
 		}
 	}
 
@@ -306,6 +318,295 @@ func (n Node) Cipher() string {
 	for _, key := range []string{"cipher", "method", "security"} {
 		if s, ok := n.Config[key].(string); ok && s != "" {
 			return s
+		}
+	}
+	return ""
+}
+
+// SNI returns the normalized TLS server name indication across Clash and sing-box formats.
+func (n Node) SNI() string {
+	if n.Format == SingBoxJSON {
+		if tlsMap, ok := n.Config["tls"].(map[string]any); ok {
+			if s, ok := tlsMap["server_name"].(string); ok && s != "" {
+				return s
+			}
+		}
+		return ""
+	}
+	for _, key := range []string{"servername", "sni"} {
+		if s, ok := n.Config[key].(string); ok && s != "" {
+			return s
+		}
+	}
+	if plugin, _ := n.Config["plugin"].(string); plugin == "shadow-tls" || plugin == "restls" {
+		if opts, ok := n.Config["plugin-opts"].(map[string]any); ok {
+			if h, ok := opts["host"].(string); ok && h != "" {
+				return h
+			}
+		}
+	}
+	return ""
+}
+
+// ALPN returns the normalized ALPN protocol list across Clash and sing-box formats.
+func (n Node) ALPN() []string {
+	if n.Format == SingBoxJSON {
+		if tlsMap, ok := n.Config["tls"].(map[string]any); ok {
+			if list := stringSliceValue(tlsMap["alpn"]); len(list) > 0 {
+				return list
+			}
+		}
+		return emptyStringSlice
+	}
+	if list := stringSliceValue(n.Config["alpn"]); len(list) > 0 {
+		return list
+	}
+	if opts, ok := n.Config["plugin-opts"].(map[string]any); ok {
+		if list := stringSliceValue(opts["alpn"]); len(list) > 0 {
+			return list
+		}
+	}
+	return emptyStringSlice
+}
+
+// HasReality reports whether Reality TLS transport is configured on the node.
+func (n Node) HasReality() bool {
+	if n.Format == SingBoxJSON {
+		if tlsMap, ok := n.Config["tls"].(map[string]any); ok {
+			if r, ok := tlsMap["reality"].(map[string]any); ok {
+				if r["enabled"] == true {
+					return true
+				}
+				if pk, _ := r["public_key"].(string); pk != "" {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if r, ok := n.Config["reality-opts"].(map[string]any); ok {
+		if pk, _ := r["public-key"].(string); pk != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// HasECH reports whether Encrypted Client Hello (ECH) is enabled on the node.
+func (n Node) HasECH() bool {
+	if n.Format == SingBoxJSON {
+		if tlsMap, ok := n.Config["tls"].(map[string]any); ok {
+			if e, ok := tlsMap["ech"].(map[string]any); ok && e["enabled"] == true {
+				return true
+			}
+		}
+		return false
+	}
+	if e, ok := n.Config["ech-opts"].(map[string]any); ok && e["enable"] == true {
+		return true
+	}
+	if opts, ok := n.Config["plugin-opts"].(map[string]any); ok {
+		if e, ok := opts["ech-opts"].(map[string]any); ok && e["enable"] == true {
+			return true
+		}
+	}
+	return false
+}
+
+// InsecureTLS reports whether TLS certificate verification is disabled on the node.
+func (n Node) InsecureTLS() bool {
+	if n.Format == SingBoxJSON {
+		if tlsMap, ok := n.Config["tls"].(map[string]any); ok && tlsMap["insecure"] == true {
+			return true
+		}
+		return false
+	}
+	if n.Config["skip-cert-verify"] == true {
+		return true
+	}
+	if opts, ok := n.Config["plugin-opts"].(map[string]any); ok && opts["skip-cert-verify"] == true {
+		return true
+	}
+	return false
+}
+
+// TransportHost returns the normalized transport Host header or hostname across Clash and sing-box formats.
+func (n Node) TransportHost() string {
+	if n.Format == SingBoxJSON {
+		tr, ok := n.Config["transport"].(map[string]any)
+		if !ok {
+			return ""
+		}
+		if h := firstStringValue(tr["host"]); h != "" {
+			return h
+		}
+		if headers, ok := tr["headers"].(map[string]any); ok {
+			return headerValueCI(headers, "host")
+		}
+		return ""
+	}
+	if ws, ok := n.Config["ws-opts"].(map[string]any); ok {
+		if headers, ok := ws["headers"].(map[string]any); ok {
+			if h := headerValueCI(headers, "host"); h != "" {
+				return h
+			}
+		}
+	}
+	if headers, ok := n.Config["ws-headers"].(map[string]any); ok {
+		if h := headerValueCI(headers, "host"); h != "" {
+			return h
+		}
+	}
+	if h2, ok := n.Config["h2-opts"].(map[string]any); ok {
+		if h := firstStringValue(h2["host"]); h != "" {
+			return h
+		}
+	}
+	if httpOpts, ok := n.Config["http-opts"].(map[string]any); ok {
+		if headers, ok := httpOpts["headers"].(map[string]any); ok {
+			if h := headerValueCI(headers, "host"); h != "" {
+				return h
+			}
+		}
+	}
+	if xhttp, ok := n.Config["xhttp-opts"].(map[string]any); ok {
+		if h := firstStringValue(xhttp["host"]); h != "" {
+			return h
+		}
+	}
+	if opts, ok := n.Config["plugin-opts"].(map[string]any); ok {
+		if h := firstStringValue(opts["host"]); h != "" {
+			return h
+		}
+	}
+	if opts, ok := n.Config["obfs-opts"].(map[string]any); ok {
+		if h := firstStringValue(opts["host"]); h != "" {
+			return h
+		}
+	}
+	return ""
+}
+
+// TransportPath returns the normalized transport path or gRPC service name across Clash and sing-box formats.
+func (n Node) TransportPath() string {
+	if n.Format == SingBoxJSON {
+		tr, ok := n.Config["transport"].(map[string]any)
+		if !ok {
+			return ""
+		}
+		for _, key := range []string{"path", "service_name"} {
+			if p := firstStringValue(tr[key]); p != "" {
+				return p
+			}
+		}
+		return ""
+	}
+	if ws, ok := n.Config["ws-opts"].(map[string]any); ok {
+		if p := firstStringValue(ws["path"]); p != "" {
+			return p
+		}
+	}
+	if p := firstStringValue(n.Config["ws-path"]); p != "" {
+		return p
+	}
+	if grpcOpts, ok := n.Config["grpc-opts"].(map[string]any); ok {
+		if p := firstStringValue(grpcOpts["grpc-service-name"]); p != "" {
+			return p
+		}
+	}
+	if h2, ok := n.Config["h2-opts"].(map[string]any); ok {
+		if p := firstStringValue(h2["path"]); p != "" {
+			return p
+		}
+	}
+	if httpOpts, ok := n.Config["http-opts"].(map[string]any); ok {
+		if p := firstStringValue(httpOpts["path"]); p != "" {
+			return p
+		}
+	}
+	if xhttp, ok := n.Config["xhttp-opts"].(map[string]any); ok {
+		if p := firstStringValue(xhttp["path"]); p != "" {
+			return p
+		}
+	}
+	if opts, ok := n.Config["plugin-opts"].(map[string]any); ok {
+		if p := firstStringValue(opts["path"]); p != "" {
+			return p
+		}
+	}
+	return ""
+}
+
+// Plugin returns the normalized lowercase plugin name configured on the node, if any.
+func (n Node) Plugin() string {
+	if p, ok := n.Config["plugin"].(string); ok {
+		return strings.ToLower(strings.TrimSpace(p))
+	}
+	return ""
+}
+
+func normalizeSSCipher(cipher string) string {
+	if !strings.HasPrefix(cipher, "AEAD_") {
+		return cipher
+	}
+	if cipher == "AEAD_CHACHA20_POLY1305" {
+		return "chacha20-ietf-poly1305"
+	}
+	return strings.ToLower(strings.ReplaceAll(strings.TrimPrefix(cipher, "AEAD_"), "_", "-"))
+}
+
+func stringSliceValue(raw any) []string {
+	switch v := raw.(type) {
+	case []string:
+		if len(v) == 0 {
+			return nil
+		}
+		return v
+	case []any:
+		if len(v) == 0 {
+			return nil
+		}
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case string:
+		if v == "" {
+			return nil
+		}
+		return []string{v}
+	default:
+		return nil
+	}
+}
+
+func firstStringValue(raw any) string {
+	switch v := raw.(type) {
+	case string:
+		return v
+	case []string:
+		if len(v) > 0 {
+			return v[0]
+		}
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok && s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func headerValueCI(headers map[string]any, name string) string {
+	for k, v := range headers {
+		if strings.EqualFold(k, name) {
+			if s := firstStringValue(v); s != "" {
+				return s
+			}
 		}
 	}
 	return ""

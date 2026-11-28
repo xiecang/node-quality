@@ -81,17 +81,24 @@ NODE_QUALITY_TOKEN="your-secret-token" \
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `-source` | `""` | 订阅源路径、URL、inline/data URI（支持 `\|` 拼接多源） |
-| `-format` | `clash-yaml` | 输出格式：`clash-yaml`、`sing-box-json`、`uri` |
-| `-filter` | `""` | `expr` 强类型节点筛选表达式（详见 `docs/FILTER.md`） |
+| `-format` | `clash-yaml` | 输出格式：`clash-yaml`、`sing-box-json`、`uri`、`base64` |
+| `-filter` | `""` | `expr` 强类型节点筛选表达式（支持 `has()`、`fieldMatch()` 等快捷函数，详见 `docs/FILTER.md`） |
+| `-hide` | `""` | `expr` 隐藏表达式（匹配节点在 `clash-yaml` 中写入 `hidden: true`，常配合前置跳板使用） |
 | `-security` | `none` | 传输安全策略：`none`（不干预）、`tls`（清除证书跳过标记）、`strict`（强制加密 + 严格 TLS） |
+| `-o` | `""` | 输出文件路径（留空则输出到标准输出） |
+| `-ua` | `""` | 自定义拉取远程订阅的 `User-Agent` |
+| `-proxy` | `""` | 拉取远程订阅所用 HTTP/SOCKS5 代理（支持 `\|` 与多源按位对应） |
+| `-tolerate` | `false` | 宽容模式：跳过订阅中不支持的坏节点/部分失败源，并在 `stderr` 输出诊断统计 |
 
 ```sh
-# 合并多个订阅，按表达式筛选并启用严格安全策略后转为 sing-box JSON
+# 合并多个订阅，宽容跳过坏节点，按表达式筛选并启用严格安全策略后输出 sing-box JSON 到文件
 ./dist/node-quality convert \
   -source "https://sub1.example.com/clash|https://sub2.example.com/uri" \
-  -filter 'name matches "(?i)香港|hk|日本|jp" and tls and udp' \
+  -tolerate \
+  -filter 'has("香港|hk|日本|jp") and not has("倍率") and tls and udp' \
   -security strict \
-  -format sing-box-json > singbox-outbounds.json
+  -format sing-box-json \
+  -o singbox-outbounds.json
 ```
 
 ### 3. `evaluate` — 节点质量评估与解锁检测

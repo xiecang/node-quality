@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"sort"
@@ -35,6 +36,7 @@ func DecodeURI(line string) (map[string]any, error) {
 		u.Scheme = alias
 		line = u.String()
 	}
+	normalizeBase64ProxyURI(u)
 	if err := normalizeLegacyURIQuery(u); err != nil {
 		return nil, err
 	}
@@ -105,10 +107,89 @@ func normalizeLegacyURIQuery(u *url.URL) error {
 	if u.Scheme == "hysteria2" && q.Has("security") && q.Get("security") != "tls" {
 		return errors.New("Hysteria2 requires TLS")
 	}
+	if u.Scheme == "trojan" {
+		if wsValues, ok := q["ws"]; ok {
+			if len(wsValues) != 1 {
+				return errors.New("repeated URI alias")
+			}
+			wsFlag := strings.ToLower(strings.TrimSpace(wsValues[0]))
+			if wsFlag == "1" || wsFlag == "true" {
+				if existing := q.Get("type"); existing != "" && existing != "ws" {
+					return errors.New("conflicting URI aliases")
+				}
+				q.Set("type", "ws")
+			} else if wsFlag != "" && wsFlag != "0" && wsFlag != "false" {
+				return errors.New("invalid Trojan ws flag")
+			}
+			q.Del("ws")
+			changed = true
+		}
+		if wspathValues, ok := q["wspath"]; ok {
+			if len(wspathValues) != 1 {
+				return errors.New("repeated URI alias")
+			}
+			if existing, ok := q["path"]; ok && (len(existing) != 1 || existing[0] != wspathValues[0]) {
+				return errors.New("conflicting URI aliases")
+			}
+			if wspathValues[0] != "" {
+				q.Set("path", wspathValues[0])
+			}
+			q.Del("wspath")
+			changed = true
+		}
+	}
 	if changed {
 		u.RawQuery = q.Encode()
 	}
 	return nil
+}
+
+// normalizeBase64ProxyURI unpacks Shadowrocket-style base64(user:pass@host:port)
+// authority payloads used by http(s) and socks(5) sharing URIs.
+func normalizeBase64ProxyURI(u *url.URL) {
+	switch u.Scheme {
+	case "http", "https", "socks", "socks5", "socks5h":
+	default:
+		return
+	}
+	if u.User != nil || u.Port() != "" {
+		return
+	}
+	raw := u.Hostname()
+	if raw == "" || strings.Contains(raw, ".") {
+		return
+	}
+	var decoded string
+	for _, enc := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.StdEncoding} {
+		if b, err := enc.DecodeString(raw); err == nil && len(b) > 0 {
+			decoded = string(b)
+			break
+		}
+	}
+	if decoded == "" {
+		return
+	}
+	hostPart := decoded
+	var userInfo *url.Userinfo
+	if idx := strings.LastIndexByte(decoded, '@'); idx >= 0 {
+		creds := decoded[:idx]
+		hostPart = decoded[idx+1:]
+		if user, pass, hasPass := strings.Cut(creds, ":"); hasPass {
+			userInfo = url.UserPassword(user, pass)
+		} else {
+			userInfo = url.User(user)
+		}
+	}
+	host, portStr, err := net.SplitHostPort(hostPart)
+	if err != nil || host == "" {
+		return
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return
+	}
+	u.User = userInfo
+	u.Host = net.JoinHostPort(host, portStr)
 }
 
 func decodeWireGuardURI(u *url.URL) (map[string]any, error) {

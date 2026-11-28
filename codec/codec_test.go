@@ -258,3 +258,139 @@ func TestLoaderPipeSourcesAndInlineLocalProviderBlocking(t *testing.T) {
 		t.Fatalf("expected ErrNoNodes, got %v", err)
 	}
 }
+
+func TestNormalizedNodeAccessorsAndCompatibilityDetails(t *testing.T) {
+	clashVLESS, err := NewNode(map[string]any{
+		"name": "hk-reality", "type": "vless", "server": "hk.example.com", "port": 443,
+		"uuid": "00000000-0000-4000-8000-000000000001", "tls": true, "servername": "sni.example.com",
+		"alpn": []any{"h2", "http/1.1"}, "skip-cert-verify": true,
+		"reality-opts": map[string]any{"public-key": "pub", "short-id": "ab"},
+		"ech-opts":     map[string]any{"enable": true},
+		"network":      "ws", "ws-opts": map[string]any{"path": "/ws-path", "headers": map[string]any{"Host": "cdn.example.com"}},
+	}, ClashYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clashVLESS.SNI() != "sni.example.com" || len(clashVLESS.ALPN()) != 2 || clashVLESS.ALPN()[0] != "h2" ||
+		!clashVLESS.HasReality() || !clashVLESS.HasECH() || !clashVLESS.InsecureTLS() ||
+		clashVLESS.TransportHost() != "cdn.example.com" || clashVLESS.TransportPath() != "/ws-path" {
+		t.Fatalf("unexpected Clash accessors: sni=%q alpn=%v reality=%v ech=%v insecure=%v host=%q path=%q",
+			clashVLESS.SNI(), clashVLESS.ALPN(), clashVLESS.HasReality(), clashVLESS.HasECH(), clashVLESS.InsecureTLS(),
+			clashVLESS.TransportHost(), clashVLESS.TransportPath())
+	}
+
+	sbVLESS, err := NewNode(map[string]any{
+		"tag": "sb-reality", "type": "vless", "server": "jp.example.com", "server_port": 443,
+		"uuid": "00000000-0000-4000-8000-000000000001",
+		"tls": map[string]any{
+			"enabled": true, "server_name": "sb.example.com", "insecure": true, "alpn": []any{"h3"},
+			"reality": map[string]any{"enabled": true, "public_key": "pub"},
+			"ech":     map[string]any{"enabled": true},
+		},
+		"transport": map[string]any{"type": "grpc", "service_name": "grpc-svc", "host": "grpc.example.com"},
+	}, SingBoxJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sbVLESS.SNI() != "sb.example.com" || len(sbVLESS.ALPN()) != 1 || sbVLESS.ALPN()[0] != "h3" ||
+		!sbVLESS.HasReality() || !sbVLESS.HasECH() || !sbVLESS.InsecureTLS() ||
+		sbVLESS.TransportHost() != "grpc.example.com" || sbVLESS.TransportPath() != "grpc-svc" {
+		t.Fatalf("unexpected sing-box accessors: sni=%q alpn=%v reality=%v ech=%v insecure=%v host=%q path=%q",
+			sbVLESS.SNI(), sbVLESS.ALPN(), sbVLESS.HasReality(), sbVLESS.HasECH(), sbVLESS.InsecureTLS(),
+			sbVLESS.TransportHost(), sbVLESS.TransportPath())
+	}
+
+	// Legacy AEAD_* Shadowsocks cipher normalization.
+	ssNode, err := NewNode(map[string]any{
+		"name": "legacy-ss", "type": "ss", "server": "ss.example.com", "port": 8388,
+		"cipher": "AEAD_CHACHA20_POLY1305", "password": "secret", "plugin": "obfs",
+		"plugin-opts": map[string]any{"mode": "http", "host": "obfs.example.com"},
+	}, ClashYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ssNode.Cipher() != "chacha20-ietf-poly1305" || ssNode.Plugin() != "obfs" || ssNode.TransportHost() != "obfs.example.com" {
+		t.Fatalf("unexpected normalized SS node: cipher=%q plugin=%q host=%q", ssNode.Cipher(), ssNode.Plugin(), ssNode.TransportHost())
+	}
+	ssAES, err := NewNode(map[string]any{
+		"name": "legacy-ss-aes", "type": "ss", "server": "ss2.example.com", "port": 8388,
+		"cipher": "AEAD_AES_256_GCM", "password": "secret",
+	}, ClashYAML)
+	if err != nil || ssAES.Cipher() != "aes-256-gcm" {
+		t.Fatalf("expected aes-256-gcm, got %q err=%v", ssAES.Cipher(), err)
+	}
+
+	// Base64URI export roundtrips back via Decode.
+	b64Out, err := Encode([]Node{ssAES}, Base64URI)
+	if err != nil {
+		t.Fatalf("Base64URI encode failed: %v", err)
+	}
+	decoded, err := Decode(b64Out)
+	if err != nil || len(decoded.Nodes) != 1 || decoded.Nodes[0].Server() != "ss2.example.com" {
+		t.Fatalf("Base64URI roundtrip failed: nodes=%+v err=%v", decoded.Nodes, err)
+	}
+
+	// Shadowrocket full-Base64 socks5 URI.
+	socksCfg, err := DecodeURI("socks5://dXNlcjpwYXNzQDEuMi4zLjQ6MTA4MA#sr-socks")
+	if err != nil {
+		t.Fatalf("DecodeURI base64 socks5 failed: %v", err)
+	}
+	if socksCfg["server"] != "1.2.3.4" || fmt.Sprint(socksCfg["port"]) != "1080" || socksCfg["username"] != "user" || socksCfg["password"] != "pass" {
+		t.Fatalf("unexpected decoded base64 socks5: %+v", socksCfg)
+	}
+
+	// Legacy Trojan ws=1&wspath=/chat query parameters.
+	trojanCfg, err := DecodeURI("trojan://secret@tj.example.com:443?ws=1&wspath=%2Fchat&host=cdn.example.com&sni=tj.example.com#tj-ws")
+	if err != nil {
+		t.Fatalf("DecodeURI legacy trojan ws failed: %v", err)
+	}
+	if trojanCfg["network"] != "ws" {
+		t.Fatalf("expected network=ws, got %+v", trojanCfg)
+	}
+	wsOpts, _ := trojanCfg["ws-opts"].(map[string]any)
+	if wsOpts["path"] != "/chat" {
+		t.Fatalf("expected ws path /chat, got %+v", wsOpts)
+	}
+
+	// Hysteria2 URI bandwidth normalization (Mbps / MBps -> numeric Mbps).
+	hy2Node, err := NewNode(map[string]any{
+		"name": "hy2-bw", "type": "hysteria2", "server": "hy2.example.com", "port": 443,
+		"password": "secret", "up": "10 MBps", "down": "200 Mbps",
+	}, ClashYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hy2URI, err := Encode([]Node{hy2Node}, URI)
+	if err != nil {
+		t.Fatalf("Hysteria2 URI encode failed: %v", err)
+	}
+	if !strings.Contains(string(hy2URI), "up=80") || !strings.Contains(string(hy2URI), "down=200") {
+		t.Fatalf("expected normalized Mbps in hy2 URI, got %s", hy2URI)
+	}
+
+	// Shadowrocket full-Base64 https URI with remarks + Hysteria v1 Mbps normalization + Trojan conflict rejection.
+	httpsCfg, err := DecodeURI("https://dXNlcjpwYXNzQDEuMi4zLjQ6NDQz?remarks=SR-HTTPS")
+	if err != nil {
+		t.Fatalf("DecodeURI base64 https failed: %v", err)
+	}
+	if httpsCfg["server"] != "1.2.3.4" || fmt.Sprint(httpsCfg["port"]) != "443" || httpsCfg["tls"] != true || httpsCfg["name"] != "SR-HTTPS" {
+		t.Fatalf("unexpected decoded base64 https: %+v", httpsCfg)
+	}
+	if _, err := DecodeURI("trojan://secret@tj.example.com:443?ws=1&type=grpc#conflict"); err == nil {
+		t.Fatal("expected conflicting ws=1 and type=grpc Trojan URI to fail")
+	}
+	hy1Node, err := NewNode(map[string]any{
+		"name": "hy1-bw", "type": "hysteria", "server": "hy1.example.com", "port": 443,
+		"auth-str": "secret", "up": "10 MBps", "down": "1 Gbps",
+	}, ClashYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hy1URI, err := Encode([]Node{hy1Node}, URI)
+	if err != nil {
+		t.Fatalf("Hysteria v1 URI encode failed: %v", err)
+	}
+	if !strings.Contains(string(hy1URI), "up=80") || !strings.Contains(string(hy1URI), "down=1000") {
+		t.Fatalf("expected normalized Mbps in hy1 URI, got %s", hy1URI)
+	}
+}

@@ -1,6 +1,7 @@
 package codec
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -49,6 +50,12 @@ func EncodeNamed(nodes []Node, format Format, names map[string]string) ([]byte, 
 			lines = append(lines, line)
 		}
 		return []byte(strings.Join(lines, "\n")), nil
+	case Base64URI:
+		raw, err := EncodeNamed(nodes, URI, names)
+		if err != nil {
+			return nil, err
+		}
+		return []byte(base64.StdEncoding.EncodeToString(raw)), nil
 	default:
 		return nil, fmt.Errorf("unsupported output format %q", format)
 	}

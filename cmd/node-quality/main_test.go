@@ -149,3 +149,58 @@ func TestCLIConvertSecurityPolicyAndServicesFlag(t *testing.T) {
 	}
 	_ = http.StatusOK
 }
+
+func TestCLIConvertBase64OutputHideUAAndTolerate(t *testing.T) {
+	var gotUA string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.UserAgent()
+		fmt.Fprint(w, "proxies:\n"+
+			"- {name: hk-relay, type: ss, cipher: aes-128-gcm, password: secret, server: 1.1.1.1, port: 443}\n"+
+			"- {name: jp-exit, type: ss, cipher: aes-128-gcm, password: secret, server: 1.1.1.2, port: 443, dialer-proxy: hk-relay}\n"+
+			"- {name: bad-entry, type: unknownproto, server: 1.1.1.3, port: 443}\n")
+	}))
+	defer srv.Close()
+
+	// Strict mode rejects bad-entry even with custom UA.
+	if _, err := captureRunStdout(t, []string{"node-quality", "convert", "-source", srv.URL, "-ua", "MyClient/1.0"}); err == nil {
+		t.Fatal("expected strict convert to reject unsupported entry")
+	}
+	if !strings.Contains(gotUA, "MyClient/1.0") {
+		t.Fatalf("expected custom UA forwarded, got %q", gotUA)
+	}
+
+	// -tolerate skips bad-entry, -hide marks hk-relay hidden:true, -o writes output file.
+	outFile := t.TempDir() + "/out.yaml"
+	if _, err := captureRunStdout(t, []string{
+		"node-quality", "convert",
+		"-source", srv.URL,
+		"-tolerate",
+		"-hide", `has("relay")`,
+		"-o", outFile,
+	}); err != nil {
+		t.Fatalf("tolerate convert failed: %v", err)
+	}
+	data, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	if !strings.Contains(text, "hk-relay") || !strings.Contains(text, "hidden: true") || !strings.Contains(text, "jp-exit") || strings.Contains(text, "bad-entry") {
+		t.Fatalf("unexpected tolerate/hide output:\n%s", text)
+	}
+
+	// -format base64 exports Base64-encoded URI list for standalone nodes.
+	b64Out, err := captureRunStdout(t, []string{
+		"node-quality", "convert",
+		"-source", srv.URL,
+		"-tolerate",
+		"-filter", `not relay`,
+		"-format", "base64",
+	})
+	if err != nil {
+		t.Fatalf("base64 convert failed: %v", err)
+	}
+	if len(bytes.TrimSpace(b64Out)) == 0 || strings.Contains(string(b64Out), "ss://") {
+		t.Fatalf("expected base64-encoded URI output, got %q", string(b64Out))
+	}
+}

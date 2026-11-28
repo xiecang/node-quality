@@ -137,6 +137,10 @@ func encodeURI(n Node) (string, error) {
 		u.User = url.User(fmt.Sprint(c["password"]))
 		if typeName == "hysteria2" {
 			for field, param := range uriHy2QueryMap {
+				if (field == "up" || field == "down") && c[field] != nil && !emptyScalar(c[field]) {
+					q.Set(param, formatURIMbps(c[field]))
+					continue
+				}
 				setURIQuery(q, c, field, param)
 			}
 		}
@@ -152,8 +156,8 @@ func encodeURI(n Node) (string, error) {
 			setURIQuery(q, c, "obfs", "obfsParam")
 		}
 		for _, field := range []string{"up", "down"} {
-			if value := c[field]; value != nil {
-				q.Set(field, fmt.Sprint(value))
+			if value := c[field]; value != nil && !emptyScalar(value) {
+				q.Set(field, formatURIMbps(value))
 			}
 		}
 	case "tuic":
@@ -341,6 +345,17 @@ func encodeLegacyURI(node Node, c map[string]any) (string, error) {
 	}
 	u.RawQuery = q.Encode()
 	return u.String(), nil
+}
+
+func formatURIMbps(raw any) string {
+	s := strings.TrimSpace(fmt.Sprint(raw))
+	if s == "" {
+		return ""
+	}
+	if mb, err := rateToMbps(s); err == nil && mb > 0 {
+		return strconv.Itoa(mb)
+	}
+	return s
 }
 
 func netJoinHostPort(host, port string) string {

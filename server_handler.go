@@ -52,6 +52,8 @@ func ServerHandler(plan Plan, budget *Budget, probeOpts probe.Options) http.Hand
 		query := r.URL.Query()
 		output, diagnostics, err := convertInlineSource(content, codec.Format(query.Get("format")), filter.Options{
 			Filter: query.Get("filter"),
+		}, filter.Options{
+			Filter: query.Get("hide"),
 		})
 		if err != nil {
 			w.Header().Set("Content-Type", "application/json")
@@ -102,7 +104,7 @@ func ServerHandler(plan Plan, budget *Budget, probeOpts probe.Options) http.Hand
 	return mux
 }
 
-func convertInlineSource(content []byte, format codec.Format, opts filter.Options) ([]byte, []codec.Diagnostic, error) {
+func convertInlineSource(content []byte, format codec.Format, opts filter.Options, hideOpts filter.Options) ([]byte, []codec.Diagnostic, error) {
 	decoded, err := codec.Decode(content)
 	if err != nil {
 		return nil, decoded.Diagnostics, err
@@ -117,9 +119,24 @@ func convertInlineSource(content []byte, format codec.Format, opts filter.Option
 	if err != nil {
 		return nil, decoded.Diagnostics, err
 	}
+	hideSelector, err := filter.Compile(hideOpts)
+	if err != nil {
+		return nil, decoded.Diagnostics, err
+	}
 	nodes, err := selector.Prune(decoded.Nodes)
 	if err != nil {
 		return nil, decoded.Diagnostics, err
+	}
+	if hideSelector.Active() {
+		hideMask, err := hideSelector.Match(nodes)
+		if err != nil {
+			return nil, decoded.Diagnostics, err
+		}
+		for i := range nodes {
+			if hideMask[i] {
+				nodes[i].Hidden = true
+			}
+		}
 	}
 	output, err := codec.Encode(nodes, format)
 	return output, decoded.Diagnostics, err
