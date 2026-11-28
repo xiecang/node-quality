@@ -182,7 +182,7 @@ func ClashConfig(node Node) (map[string]any, error) {
 				if !ok {
 					return nil, errors.New("invalid Hysteria2 obfs")
 				}
-				if err := checkSingBoxMapKeys(om, "type password", "obfs"); err != nil {
+				if err := checkSingBoxSubKeys(om, singBoxSubKeySets["obfs"], "obfs"); err != nil {
 					return nil, err
 				}
 				oType, _ := om["type"].(string)
@@ -206,7 +206,7 @@ func ClashConfig(node Node) (map[string]any, error) {
 			if !ok {
 				return nil, errors.New("invalid udp_over_tcp")
 			}
-			if err := checkSingBoxMapKeys(um, "enabled version", "udp_over_tcp"); err != nil {
+			if err := checkSingBoxSubKeys(um, singBoxSubKeySets["udp_over_tcp"], "udp_over_tcp"); err != nil {
 				return nil, err
 			}
 			if um["enabled"] == true {
@@ -275,13 +275,6 @@ func applySingBoxTLSToClash(raw any, typeName string, result map[string]any) err
 	if !ok {
 		return errors.New("invalid native TLS")
 	}
-	tlsFields := map[string]string{
-		"enabled":     "tls",
-		"server_name": "servername",
-		"insecure":    "skip-cert-verify",
-		"alpn":        "alpn",
-		"disable_sni": "disable-sni",
-	}
 	for field, v := range tlsMap {
 		switch field {
 		case "utls":
@@ -292,7 +285,7 @@ func applySingBoxTLSToClash(raw any, typeName string, result map[string]any) err
 			if m["enabled"] != true {
 				continue
 			}
-			if err := checkSingBoxMapKeys(m, "enabled fingerprint", "tls.utls"); err != nil {
+			if err := checkSingBoxSubKeys(m, singBoxSubKeySets["tls.utls"], "tls.utls"); err != nil {
 				return err
 			}
 			if fp, _ := m["fingerprint"].(string); fp != "" {
@@ -306,7 +299,7 @@ func applySingBoxTLSToClash(raw any, typeName string, result map[string]any) err
 			if m["enabled"] != true {
 				continue
 			}
-			if err := checkSingBoxMapKeys(m, "enabled public_key short_id", "tls.reality"); err != nil {
+			if err := checkSingBoxSubKeys(m, singBoxSubKeySets["tls.reality"], "tls.reality"); err != nil {
 				return err
 			}
 			out := map[string]any{}
@@ -324,7 +317,7 @@ func applySingBoxTLSToClash(raw any, typeName string, result map[string]any) err
 			if m["enabled"] != true {
 				continue
 			}
-			if err := checkSingBoxMapKeys(m, "enabled config query_server_name", "tls.ech"); err != nil {
+			if err := checkSingBoxSubKeys(m, singBoxSubKeySets["tls.ech"], "tls.ech"); err != nil {
 				return err
 			}
 			out := map[string]any{"enable": true}
@@ -351,7 +344,7 @@ func applySingBoxTLSToClash(raw any, typeName string, result map[string]any) err
 			}
 			result["ca-str"] = cert
 		default:
-			target, ok := tlsFields[field]
+			target, ok := singBoxTLSFieldMap[field]
 			if !ok {
 				return fmt.Errorf("unmapped TLS field %s", field)
 			}
@@ -375,12 +368,7 @@ func applySingBoxTransportToClash(raw any, result map[string]any) error {
 			if k == "type" {
 				continue
 			}
-			mapped := map[string]string{
-				"path":                   "path",
-				"headers":                "headers",
-				"max_early_data":         "max-early-data",
-				"early_data_header_name": "early-data-header-name",
-			}[k]
+			mapped := singBoxWSFieldMap[k]
 			if mapped == "" {
 				return fmt.Errorf("unmapped WS field %s", k)
 			}
@@ -396,7 +384,7 @@ func applySingBoxTransportToClash(raw any, result map[string]any) error {
 		}
 		result["ws-opts"] = opts
 	case "httpupgrade":
-		if err := checkSingBoxMapKeys(transport, "type host path headers", "transport"); err != nil {
+		if err := checkSingBoxSubKeys(transport, singBoxSubKeySets["transport.httpup"], "transport"); err != nil {
 			return err
 		}
 		result["network"] = "ws"
@@ -420,7 +408,7 @@ func applySingBoxTransportToClash(raw any, result map[string]any) error {
 		}
 		result["ws-opts"] = opts
 	case "grpc":
-		if err := checkSingBoxMapKeys(transport, "type service_name", "transport"); err != nil {
+		if err := checkSingBoxSubKeys(transport, singBoxSubKeySets["transport.grpc"], "transport"); err != nil {
 			return err
 		}
 		result["network"] = "grpc"
@@ -430,7 +418,7 @@ func applySingBoxTransportToClash(raw any, result map[string]any) error {
 		}
 		result["grpc-opts"] = opts
 	case "http":
-		if err := checkSingBoxMapKeys(transport, "type host path method headers", "transport"); err != nil {
+		if err := checkSingBoxSubKeys(transport, singBoxSubKeySets["transport.http"], "transport"); err != nil {
 			return err
 		}
 		hasMethod := !emptyScalar(transport["method"])
@@ -486,7 +474,7 @@ func convertSingBoxMultiplexToClash(raw any) (map[string]any, error) {
 	if !ok {
 		return nil, errors.New("invalid multiplex")
 	}
-	if err := checkSingBoxMapKeys(m, "enabled protocol max_connections min_streams max_streams padding brutal", "multiplex"); err != nil {
+	if err := checkSingBoxSubKeys(m, singBoxSubKeySets["multiplex"], "multiplex"); err != nil {
 		return nil, err
 	}
 	if m["enabled"] != true {
@@ -513,7 +501,7 @@ func convertSingBoxMultiplexToClash(raw any) (map[string]any, error) {
 		if !ok {
 			return nil, errors.New("invalid multiplex.brutal")
 		}
-		if err := checkSingBoxMapKeys(bm, "enabled up_mbps down_mbps", "multiplex.brutal"); err != nil {
+		if err := checkSingBoxSubKeys(bm, singBoxSubKeySets["multiplex.brutal"], "multiplex.brutal"); err != nil {
 			return nil, err
 		}
 		if bm["enabled"] == true {
@@ -655,14 +643,6 @@ func wireguardSingBoxToClash(node Node) (map[string]any, error) {
 				return nil, errors.New("WireGuard peers required")
 			}
 			mapped := make([]any, 0, len(peers))
-			fields := map[string]string{
-				"address":        "server",
-				"port":           "port",
-				"public_key":     "public-key",
-				"pre_shared_key": "pre-shared-key",
-				"allowed_ips":    "allowed-ips",
-				"reserved":       "reserved",
-			}
 			for _, raw := range peers {
 				peer, ok := raw.(map[string]any)
 				if !ok {
@@ -670,7 +650,7 @@ func wireguardSingBoxToClash(node Node) (map[string]any, error) {
 				}
 				m := map[string]any{}
 				for k, v := range peer {
-					target, ok := fields[k]
+					target, ok := singBoxWGPeerFieldMap[k]
 					if !ok {
 						return nil, fmt.Errorf("unmapped WireGuard peer field %q", k)
 					}
@@ -693,10 +673,10 @@ func wireguardSingBoxToClash(node Node) (map[string]any, error) {
 }
 
 func foldShadowTLSHelperToClash(ssNode, helperNode Node, displayName string, names map[string]string) (map[string]any, error) {
-	if err := checkSingBoxMapKeys(ssNode.Config, "type tag method password udp_over_tcp multiplex network detour", "shadowsocks"); err != nil {
+	if err := checkSingBoxSubKeys(ssNode.Config, singBoxSubKeySets["shadowsocks"], "shadowsocks"); err != nil {
 		return nil, err
 	}
-	if err := checkSingBoxMapKeys(helperNode.Config, "type tag server server_port version password tls tcp_fast_open tcp_multi_path detour", "shadowtls"); err != nil {
+	if err := checkSingBoxSubKeys(helperNode.Config, singBoxSubKeySets["shadowtls"], "shadowtls"); err != nil {
 		return nil, err
 	}
 	out := map[string]any{
@@ -755,7 +735,7 @@ func foldShadowTLSHelperToClash(ssNode, helperNode Node, displayName string, nam
 		pluginOpts["password"] = pass
 	}
 	if tlsMap, ok := helperNode.Config["tls"].(map[string]any); ok {
-		if err := checkSingBoxMapKeys(tlsMap, "enabled server_name alpn insecure utls", "shadowtls.tls"); err != nil {
+		if err := checkSingBoxSubKeys(tlsMap, singBoxSubKeySets["shadowtls.tls"], "shadowtls.tls"); err != nil {
 			return nil, err
 		}
 		if sni, _ := tlsMap["server_name"].(string); sni != "" {
@@ -768,7 +748,7 @@ func foldShadowTLSHelperToClash(ssNode, helperNode Node, displayName string, nam
 			pluginOpts["skip-cert-verify"] = true
 		}
 		if utlsMap, ok := tlsMap["utls"].(map[string]any); ok && utlsMap["enabled"] == true {
-			if err := checkSingBoxMapKeys(utlsMap, "enabled fingerprint", "shadowtls.tls.utls"); err != nil {
+			if err := checkSingBoxSubKeys(utlsMap, singBoxSubKeySets["shadowtls.tls.utls"], "shadowtls.tls.utls"); err != nil {
 				return nil, err
 			}
 			if fp, _ := utlsMap["fingerprint"].(string); fp != "" {
@@ -785,15 +765,6 @@ func foldShadowTLSHelperToClash(ssNode, helperNode Node, displayName string, nam
 		out["dialer-proxy"] = names[helperNode.Dependencies[0]]
 	}
 	return out, nil
-}
-
-func checkSingBoxMapKeys(m map[string]any, allowed, scope string) error {
-	for k, v := range m {
-		if !strings.Contains(" "+allowed+" ", " "+k+" ") && !emptyScalar(v) {
-			return fmt.Errorf("unmapped %s field %s", scope, k)
-		}
-	}
-	return nil
 }
 
 func singleStringValue(raw any, field string) (string, error) {

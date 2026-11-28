@@ -23,31 +23,8 @@ func encodeURI(n Node) (string, error) {
 	if typeName == "ssr" || typeName == "mieru" {
 		return encodeLegacyURI(n, c)
 	}
-	allowed := " name type server port hidden "
-	tls := " tls sni servername alpn skip-cert-verify client-fingerprint fingerprint "
-	transportFields := " network ws-opts grpc-opts http-opts h2-opts xhttp-opts "
-	switch typeName {
-	case "http", "socks5":
-		allowed += " username password " + tls
-	case "ss":
-		allowed += " cipher password plugin plugin-opts client-fingerprint "
-	case "vmess":
-		allowed += " uuid cipher alterId " + tls + transportFields
-	case "trojan":
-		allowed += " password reality-opts " + tls + transportFields
-	case "vless":
-		allowed += " uuid flow encryption xudp packet-addr packet-encoding reality-opts " + tls + transportFields
-	case "wireguard":
-		allowed += " ip ipv6 public-key private-key mtu reserved "
-	case "hysteria":
-		allowed += " auth-str up down obfs protocol fast-open " + tls
-	case "hysteria2":
-		allowed += " password ports up down obfs obfs-password hop-interval " + tls
-	case "tuic":
-		allowed += " uuid password congestion-controller udp-relay-mode " + tls
-	case "anytls":
-		allowed += " password " + tls
-	default:
+	allowed, ok := uriEncodeFieldsByType[typeName]
+	if !ok {
 		return "", fmt.Errorf("URI export unsupported for %s", typeName)
 	}
 	if typeName == "vmess" {
@@ -69,7 +46,7 @@ func encodeURI(n Node) (string, error) {
 		delete(c, "packet-encoding")
 	}
 	for field, value := range c {
-		if !strings.Contains(allowed, " "+field+" ") && !emptyScalar(value) && field != "udp" {
+		if !allowed.has(field) && !emptyScalar(value) && field != "udp" {
 			return "", fmt.Errorf("URI cannot preserve field %q", field)
 		}
 		if field == "udp" && value == false {
@@ -159,14 +136,7 @@ func encodeURI(n Node) (string, error) {
 	case "trojan", "hysteria2", "anytls":
 		u.User = url.User(fmt.Sprint(c["password"]))
 		if typeName == "hysteria2" {
-			for field, param := range map[string]string{
-				"ports":         "mport",
-				"up":            "up",
-				"down":          "down",
-				"obfs":          "obfs",
-				"obfs-password": "obfs-password",
-				"hop-interval":  "hop-interval",
-			} {
+			for field, param := range uriHy2QueryMap {
 				setURIQuery(q, c, field, param)
 			}
 		}
@@ -174,7 +144,7 @@ func encodeURI(n Node) (string, error) {
 		if value := c["auth-str"]; value != nil {
 			q.Set("auth", fmt.Sprint(value))
 		}
-		for field, param := range map[string]string{"protocol": "protocol", "sni": "peer", "fast-open": "fastopen"} {
+		for field, param := range uriHyQueryMap {
 			setURIQuery(q, c, field, param)
 		}
 		if !emptyScalar(c["obfs"]) {
@@ -299,7 +269,7 @@ func encodeURI(n Node) (string, error) {
 	}
 	if opts, ok := c["reality-opts"].(map[string]any); ok {
 		q.Set("security", "reality")
-		if err := uriFields(opts, "public-key short-id"); err != nil {
+		if err := checkURISubKeys(opts, uriSubKeySets["reality-opts"]); err != nil {
 			return "", err
 		}
 		setURIQuery(q, opts, "public-key", "pbk")
@@ -319,16 +289,9 @@ func encodeURI(n Node) (string, error) {
 
 func encodeLegacyURI(node Node, c map[string]any) (string, error) {
 	kind, _ := c["type"].(string)
-	allowed := " name type server port udp password hidden "
-	if kind == "ssr" {
-		allowed += " cipher protocol obfs protocol-param obfs-param "
-	} else {
-		allowed += " username transport port-range multiplexing handshake-mode traffic-pattern "
-	}
-	for key, value := range c {
-		if !emptyScalar(value) && !strings.Contains(allowed, " "+key+" ") {
-			return "", fmt.Errorf("URI cannot preserve field %q", key)
-		}
+	allowed := uriLegacyEncodeFieldsByType[kind]
+	if err := checkURISubKeys(c, allowed); err != nil {
+		return "", err
 	}
 	if c["udp"] == false {
 		return "", errors.New("URI cannot preserve UDP disable")
@@ -351,7 +314,7 @@ func encodeLegacyURI(node Node, c map[string]any) (string, error) {
 			cipher = "none"
 		}
 		q := url.Values{"remarks": {b64(node.Name)}}
-		for field, param := range map[string]string{"obfs-param": "obfsparam", "protocol-param": "protoparam"} {
+		for field, param := range uriSSREncodeQueryFields {
 			if v := value(field); v != "" {
 				q.Set(param, b64(v))
 			}

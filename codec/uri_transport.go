@@ -32,15 +32,6 @@ func uriStringList(value any) (string, error) {
 	return strings.Join(values, ","), nil
 }
 
-func uriFields(c map[string]any, allowed string) error {
-	for field, value := range c {
-		if !emptyScalar(value) && !strings.Contains(" "+allowed+" ", " "+field+" ") {
-			return fmt.Errorf("URI cannot preserve field %q", field)
-		}
-	}
-	return nil
-}
-
 func encodeURITransport(c map[string]any) (url.Values, error) {
 	q := url.Values{}
 	network, _ := c["network"].(string)
@@ -52,12 +43,12 @@ func encodeURITransport(c map[string]any) (url.Values, error) {
 	switch network {
 	case "ws", "httpupgrade":
 		opts, _ = c["ws-opts"].(map[string]any)
-		if err := uriFields(opts, "path headers v2ray-http-upgrade max-early-data early-data-header-name v2ray-http-upgrade-fast-open"); err != nil {
+		if err := checkURISubKeys(opts, uriSubKeySets["ws-opts"]); err != nil {
 			return nil, err
 		}
 		setURIQuery(q, opts, "path", "path")
 		if headers, ok := opts["headers"].(map[string]any); ok {
-			if err := uriFields(headers, "Host"); err != nil {
+			if err := checkURISubKeys(headers, uriSubKeySets["headers.host"]); err != nil {
 				return nil, err
 			}
 			setURIQuery(q, headers, "Host", "host")
@@ -72,7 +63,7 @@ func encodeURITransport(c map[string]any) (url.Values, error) {
 		}
 	case "grpc":
 		opts, _ = c["grpc-opts"].(map[string]any)
-		if err := uriFields(opts, "grpc-service-name grpc-user-agent"); err != nil {
+		if err := checkURISubKeys(opts, uriSubKeySets["grpc-opts"]); err != nil {
 			return nil, err
 		}
 		setURIQuery(q, opts, "grpc-service-name", "serviceName")
@@ -81,7 +72,7 @@ func encodeURITransport(c map[string]any) (url.Values, error) {
 		q.Set("type", "tcp")
 		q.Set("headerType", "http")
 		opts, _ = c["http-opts"].(map[string]any)
-		if err := uriFields(opts, "path headers method"); err != nil {
+		if err := checkURISubKeys(opts, uriSubKeySets["http-opts"]); err != nil {
 			return nil, err
 		}
 		if opts["path"] != nil {
@@ -95,7 +86,7 @@ func encodeURITransport(c map[string]any) (url.Values, error) {
 			q.Set("path", text)
 		}
 		if headers, ok := opts["headers"].(map[string]any); ok {
-			if err := uriFields(headers, "Host"); err != nil {
+			if err := checkURISubKeys(headers, uriSubKeySets["headers.host"]); err != nil {
 				return nil, err
 			}
 			if headers["Host"] != nil {
@@ -109,7 +100,7 @@ func encodeURITransport(c map[string]any) (url.Values, error) {
 		setURIQuery(q, opts, "method", "method")
 	case "h2":
 		opts, _ = c["h2-opts"].(map[string]any)
-		if err := uriFields(opts, "path host"); err != nil {
+		if err := checkURISubKeys(opts, uriSubKeySets["h2-opts"]); err != nil {
 			return nil, err
 		}
 		setURIQuery(q, opts, "path", "path")
@@ -246,7 +237,7 @@ func encodeXHTTPExtra(opts map[string]any, download bool) (map[string]any, error
 					if !ok {
 						return nil, errors.New("invalid XHTTP Reality")
 					}
-					if err := uriFields(r, "public-key short-id"); err != nil {
+					if err := checkURISubKeys(r, uriSubKeySets["reality-opts"]); err != nil {
 						return nil, err
 					}
 					downloadSettings["security"] = "reality"
@@ -364,22 +355,29 @@ func decodeURITransport(q url.Values, c map[string]any) error {
 	return nil
 }
 
+var (
+	xhttpReverseFields = invertStringMap(xhttpFields, map[string]string{
+		"noGRPCHeader":     "no-grpc-header",
+		"noGrpcHeader":     "no-grpc-header",
+		"uplinkHTTPMethod": "uplink-http-method",
+	})
+	reuseReverseFields = invertStringMap(reuseFields, nil)
+)
+
+func invertStringMap(src, extra map[string]string) map[string]string {
+	out := make(map[string]string, len(src)+len(extra))
+	for k, v := range src {
+		out[v] = k
+	}
+	for k, v := range extra {
+		out[k] = v
+	}
+	return out
+}
+
 func decodeXHTTPExtra(extra, opts map[string]any, download bool) error {
 	for key, value := range extra {
-		field := ""
-		for f, p := range xhttpFields {
-			if key == p {
-				field = f
-				break
-			}
-		}
-		if key == "noGRPCHeader" || key == "noGrpcHeader" {
-			field = "no-grpc-header"
-		}
-		if key == "uplinkHTTPMethod" {
-			field = "uplink-http-method"
-		}
-		if field != "" {
+		if field := xhttpReverseFields[key]; field != "" {
 			opts[field] = value
 			continue
 		}
@@ -396,17 +394,11 @@ func decodeXHTTPExtra(extra, opts map[string]any, download bool) error {
 			}
 			rs := map[string]any{}
 			for k, v := range xmux {
-				found := false
-				for f, p := range reuseFields {
-					if k == p {
-						rs[f] = v
-						found = true
-						break
-					}
-				}
-				if !found {
+				field, ok := reuseReverseFields[k]
+				if !ok {
 					return errors.New("unsupported XHTTP xmux setting")
 				}
+				rs[field] = v
 			}
 			opts["reuse-settings"] = rs
 		case "extra":
@@ -465,7 +457,7 @@ func decodeXHTTPExtra(extra, opts map[string]any, download bool) error {
 					if !ok {
 						return errors.New("invalid XHTTP Reality")
 					}
-					if err := uriFields(r, "publicKey shortId"); err != nil {
+					if err := checkURISubKeys(r, uriSubKeySets["reality-settings"]); err != nil {
 						return err
 					}
 					d["reality-opts"] = map[string]any{"public-key": r["publicKey"], "short-id": r["shortId"]}

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -54,9 +55,15 @@ func queryIP(ctx context.Context, client *http.Client, plan Plan) []IPResult {
 	}
 	sort.Strings(providers)
 
-	results := make([]IPResult, 0, len(providers))
-	fresh := make([]bool, 0, len(providers))
-	for _, provider := range providers {
+	results := make([]IPResult, len(providers))
+	fresh := make([]bool, len(providers))
+	type providerFetch struct {
+		index        int
+		address      string
+		usedTemplate bool
+	}
+	var fetches []providerFetch
+	for i, provider := range providers {
 		address := plan.IPProviders[provider]
 		revision := fmt.Sprintf("%x", sha256.Sum256([]byte("ip-check-v1\x00"+address)))
 		result := IPResult{CheckRevision: revision, Provider: provider, Status: Unknown, MeasuredAt: time.Now()}
@@ -68,26 +75,30 @@ func queryIP(ctx context.Context, client *http.Client, plan Plan) []IPResult {
 				CheckRevision: revision,
 			})
 			if err == nil && ok && cached.CheckRevision == revision && cached.Provider == provider && cached.IP == exit && cached.Family == exitFamily && cached.Status == Pass && cached.ExpiresAt.After(time.Now()) {
-				results = append(results, cached)
-				fresh = append(fresh, false)
+				results[i] = cached
 				continue
 			}
 		}
 		usedTemplate := strings.Contains(address, "{ip}")
 		if usedTemplate {
 			if exit == "" {
-				results = append(results, result)
-				fresh = append(fresh, false)
+				results[i] = result
 				continue
 			}
 			address = strings.ReplaceAll(address, "{ip}", url.QueryEscape(exit))
 		}
 		result.ExpiresAt = result.MeasuredAt.Add(7 * 24 * time.Hour)
+		results[i] = result
+		fetches = append(fetches, providerFetch{index: i, address: address, usedTemplate: usedTemplate})
+	}
+
+	fetchOne := func(job providerFetch) {
+		result := results[job.index]
 		isFreshPass := false
 		func() {
-			ctx, cancel := context.WithTimeout(ctx, plan.ProbeTimeout)
+			reqCtx, cancel := context.WithTimeout(ctx, plan.ProbeTimeout)
 			defer cancel()
-			request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+			request, err := http.NewRequestWithContext(reqCtx, http.MethodGet, job.address, nil)
 			if err != nil {
 				return
 			}
@@ -154,14 +165,28 @@ func queryIP(ctx context.Context, client *http.Client, plan Plan) []IPResult {
 				result.Reputation = data.Reputation
 				result.Confidence = data.Confidence
 			}
-			if exit != "" && (usedTemplate || result.Family == exitFamily) && result.IP != exit {
+			if exit != "" && (job.usedTemplate || result.Family == exitFamily) && result.IP != exit {
 				return
 			}
 			result.Status = Pass
 			isFreshPass = true
 		}()
-		results = append(results, result)
-		fresh = append(fresh, isFreshPass)
+		results[job.index] = result
+		fresh[job.index] = isFreshPass
+	}
+
+	if len(fetches) == 1 {
+		fetchOne(fetches[0])
+	} else if len(fetches) > 1 {
+		var wg sync.WaitGroup
+		for _, job := range fetches {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				fetchOne(job)
+			}()
+		}
+		wg.Wait()
 	}
 
 	observedByFamily := make(map[int]string, 2)

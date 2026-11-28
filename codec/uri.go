@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,15 +30,8 @@ func DecodeURI(line string) (map[string]any, error) {
 	if err != nil {
 		return nil, errors.New("invalid node URI")
 	}
-	aliases := map[string]string{
-		"hy":         "hysteria",
-		"hy2":        "hysteria2",
-		"trojan-go":  "trojan",
-		"mieru":      "mierus",
-		"socks5+tls": "socks",
-	}
 	originalScheme := u.Scheme
-	if alias, ok := aliases[u.Scheme]; ok {
+	if alias, ok := uriSchemeAliases[u.Scheme]; ok {
 		u.Scheme = alias
 		line = u.String()
 	}
@@ -95,12 +87,7 @@ func normalizeLegacyURIQuery(u *url.URL) error {
 		return errors.New("invalid node URI query")
 	}
 	changed := false
-	for alias, canonical := range map[string]string{
-		"servername":             "sni",
-		"peer":                   "sni",
-		"max_early_data":         "ed",
-		"early_data_header_name": "eh",
-	} {
+	for alias, canonical := range uriLegacyQueryAliases {
 		values, ok := q[alias]
 		if !ok {
 			continue
@@ -196,27 +183,16 @@ func decodeWireGuardURI(u *url.URL) (map[string]any, error) {
 }
 
 func validateURIQuery(u *url.URL) error {
-	common := " remarks sni alpn fp insecure allowInsecure "
-	fields := map[string]string{
-		"http": "", "https": "", "socks": "", "socks5": "", "socks5h": "",
-		"ss":        "plugin uot udp-over-tcp",
-		"vless":     "encryption flow packetEncoding security pbk sid support-x25519mlkem768 pcs type headerType path host serviceName grpcUserAgent method ed eh mode extra",
-		"trojan":    "security pbk sid pcs type headerType path host serviceName grpcUserAgent method ed eh mode extra",
-		"hysteria":  "peer auth auth_str obfs obfsParam protocol up down upmbps downmbps fastopen",
-		"hysteria2": "auth obfs obfs-password mport ports up down hop-interval pinSHA256 security",
-		"tuic":      "congestion_control udp_relay_mode disable_sni",
-		"anytls":    "hpkp",
-		"mierus":    "port protocol multiplexing handshake-mode traffic-pattern profile",
-		"wireguard": "privatekey publickey public-key address mtu reserved",
-		"wg":        "privatekey publickey public-key address mtu reserved",
-	}[u.Scheme]
+	allowed, ok := uriQueryAllowedByScheme[u.Scheme]
+	if !ok {
+		allowed = uriDefaultQueryAllowed
+	}
 	query, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
 		return errors.New("invalid node URI query")
 	}
-	allowed := strings.Fields(common + " " + fields)
 	for key, values := range query {
-		if !slices.Contains(allowed, key) || len(values) != 1 {
+		if !allowed.has(key) || len(values) != 1 {
 			return fmt.Errorf("unsupported or repeated URI parameter %q", key)
 		}
 	}
@@ -272,7 +248,7 @@ func decodeSSRURI(line string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	for key, field := range map[string]string{"remarks": "name", "obfsparam": "obfs-param", "protoparam": "protocol-param"} {
+	for key, field := range uriSSRDecodeQueryFields {
 		if value := q.Get(key); value != "" {
 			text, err := decode(value)
 			if err != nil {
@@ -284,21 +260,14 @@ func decodeSSRURI(line string) (map[string]any, error) {
 	return c, nil
 }
 
-var uriPluginFields = map[string]string{
-	"obfs":         "mode host",
-	"v2ray-plugin": "mode host path tls mux skip-cert-verify",
-	"gost-plugin":  "mode host path tls mux skip-cert-verify",
-	"shadow-tls":   "host password version alpn skip-cert-verify",
-}
-
 func encodeSSPlugin(c map[string]any) (string, error) {
 	plugin, _ := c["plugin"].(string)
 	opts, _ := c["plugin-opts"].(map[string]any)
-	fields, ok := uriPluginFields[plugin]
+	fields, ok := uriPluginFieldSets[plugin]
 	if !ok {
 		return "", fmt.Errorf("unsupported URI plugin %q", plugin)
 	}
-	if err := uriFields(opts, fields); err != nil {
+	if err := checkURISubKeys(opts, fields); err != nil {
 		return "", err
 	}
 	if opts["skip-cert-verify"] == true {
@@ -364,7 +333,7 @@ func decodeSSPluginURI(u *url.URL) (string, map[string]any, error) {
 	if plugin == "obfs-local" || plugin == "simple-obfs" {
 		plugin = "obfs"
 	}
-	fields, ok := uriPluginFields[plugin]
+	fields, ok := uriPluginFieldSets[plugin]
 	if !ok {
 		return "", nil, fmt.Errorf("unsupported URI plugin %q", plugin)
 	}
@@ -387,7 +356,7 @@ func decodeSSPluginURI(u *url.URL) (string, map[string]any, error) {
 				return "", nil, fmt.Errorf("unsupported obfs parameter %q", key)
 			}
 		}
-		if !strings.Contains(" "+fields+" ", " "+key+" ") {
+		if !fields.has(key) {
 			return "", nil, fmt.Errorf("URI plugin setting %q cannot be preserved", key)
 		}
 		switch key {

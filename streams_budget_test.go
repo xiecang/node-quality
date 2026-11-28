@@ -133,14 +133,14 @@ func (r *oneByteReader) Read(p []byte) (int, error) {
 }
 
 func TestBudgetRateLimitingConcurrencyAndPartialReads(t *testing.T) {
-	count, _, err := copyDownload(context.Background(), bytes.NewBufferString("abc"), 10, NewBudget(0))
+	count, _, err := NewBudget(0).copyStream(context.Background(), bytes.NewBufferString("abc"), 10)
 	if count != 3 || !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("bytes=%d error=%v", count, err)
 	}
 
 	budget := NewBudget(64 << 10)
 	started := time.Now()
-	count, _, err = copyDownload(context.Background(), &oneByteReader{remaining: 4096}, 4096, budget)
+	count, _, err = budget.copyStream(context.Background(), &oneByteReader{remaining: 4096}, 4096)
 	if err != nil || count != 4096 || time.Since(started) > 500*time.Millisecond {
 		t.Fatalf("partial reads consumed full chunk permits: count=%d err=%v", count, err)
 	}
@@ -212,7 +212,7 @@ func TestBudgetRateLimitingConcurrencyAndPartialReads(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _, e := copyDownload(context.Background(), bytes.NewReader(payload), int64(len(payload)), rateBudget)
+			_, _, e := rateBudget.copyStream(context.Background(), bytes.NewReader(payload), int64(len(payload)))
 			if e != nil && e != io.EOF {
 				t.Error(fmt.Errorf("parallel read error: %w", e))
 			}

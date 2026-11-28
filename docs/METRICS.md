@@ -52,7 +52,19 @@
 
 ---
 
-## 4. 证据复用与独立服务检查
+## 4. 证据复用与独立服务解锁检测
 
 - **AI 阶段下载证据复用**：当 `Plan.GeneralEvidence` 提供同一节点、同一内核版本、同一 `WorkerID`/`Environment` 且 `EvaluationRevision` 匹配的新鲜 `general` 通过报告时，`ai` 评估会直接复用其下载指标与出口 IP 结果（标记 `general_reused = true`，保留原始 `general_measured_at` 时钟），仅重新执行健康检查与三路长连接压测。
-- **独立服务可达性（`services`）**：每个 `ServiceCheck`（支持 `http`、`openai-mobile`、`anthropic`、`imgur`）拥有独立的 `CheckRevision`，增删服务检查不会使已有的 `general` 下载或 `ai` 长连接证据失效。
+- **独立服务解锁检测（`services`）**：
+  - 单次 `Plan` 最多配置 20 项 `ServiceCheck`，每节点默认 4 路并发执行；每项拥有独立的 `CheckRevision`，增删服务检查不会使已有的 `general` 下载或 `ai` 长连接证据失效。
+  - 支持全部 17 种内置 `kind`：
+    - AI 与通用：`openai-web`、`openai-mobile`（需填 `url`）、`anthropic`、`claude`、`gemini`、`muse-ai`、`imgur`、`http`（需填 `url`）
+    - 流媒体与内容：`youtube-premium`、`netflix`、`disney-plus`、`prime-video`、`spotify`、`tiktok`、`bahamut`、`bilibili-cn`、`bilibili-hk-tw`
+  - `ServiceResult` 字段语义：
+    - `status`：`pass`（已解锁/可用）、`fail`（明确受地域或风控封锁）、`unknown`（网络异常、人机验证挑战 `service_challenge` 或非预期响应）
+    - `region`：标准化 ISO 3166-1 alpha-2 地区码（如 `US`、`JP`、`SG`、`TW`），不可识别时省略
+    - `detail`：细分解锁级别，如 Netflix `full` / `originals_only`、Disney+ `full` / `soon` / `main_page`、MuseAI `risky`
+    - `measured_at`：检测实测时间戳（RFC 3339）。**`node-quality` 不写入 `expires_at`**，缓存过期窗口与重测周期由调用方按业务策略自主决定。
+  - 缓存复用机制：
+    - 当 `Plan.ServiceCacheTTL == 0`（默认）时，`Evaluate` 信任调用方通过 `Plan.ServiceEvidence` 传入且 `CheckRevision` 匹配、具有非零 `MeasuredAt` 的历史结果并直接复用免测，报告的 `fresh_until` 保持零值交由调用方填充。
+    - 当 `Plan.ServiceCacheTTL > 0` 时，`Evaluate` 额外校验 `now < measured_at + ServiceCacheTTL`，仅复用未过期结果，并按最短证据新鲜时间填充报告的 `fresh_until`。

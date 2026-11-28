@@ -45,7 +45,15 @@ type DecodeResult struct {
 }
 
 func NewNode(config map[string]any, format Format) (Node, error) {
-	config = CloneMap(config)
+	return newNodeOwned(CloneMap(config), format)
+}
+
+// newNodeOwned constructs a Node taking ownership of a freshly decoded map,
+// avoiding an extra deep CloneMap when the caller discards its reference.
+func newNodeOwned(config map[string]any, format Format) (Node, error) {
+	if config == nil {
+		config = map[string]any{}
+	}
 	hidden := false
 	if raw, exists := config["hidden"]; exists {
 		var ok bool
@@ -71,20 +79,14 @@ func NewNode(config map[string]any, format Format) (Node, error) {
 		}
 		if config["type"] == "wireguard" {
 			if peers, ok := config["peers"].([]any); ok {
-				normalized := make([]any, 0, len(peers))
 				for _, raw := range peers {
 					if peer, ok := raw.(map[string]any); ok {
-						p := CloneMap(peer)
-						if p["allowed-ips"] == nil && p["allowed_ips"] != nil {
-							p["allowed-ips"] = p["allowed_ips"]
-							delete(p, "allowed_ips")
+						if peer["allowed-ips"] == nil && peer["allowed_ips"] != nil {
+							peer["allowed-ips"] = peer["allowed_ips"]
+							delete(peer, "allowed_ips")
 						}
-						normalized = append(normalized, p)
-					} else {
-						normalized = append(normalized, raw)
 					}
 				}
-				config["peers"] = normalized
 			}
 		}
 	}

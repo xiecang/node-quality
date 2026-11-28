@@ -76,6 +76,13 @@ func newBudget(bytesPerSecond int64, nodes int) *Budget {
 	return b
 }
 
+var downloadBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 64<<10)
+		return &buf
+	},
+}
+
 func (b *Budget) take(ctx context.Context, n int) (time.Duration, error) {
 	if b.limiter == nil {
 		return 0, ctx.Err()
@@ -102,6 +109,12 @@ func (b *Budget) take(ctx context.Context, n int) (time.Duration, error) {
 	}
 	defer func() { <-b.waitGate }()
 
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
 		if err := ctx.Err(); err != nil {
 			return time.Since(waitStart), err
@@ -117,11 +130,15 @@ func (b *Budget) take(ctx context.Context, n int) (time.Duration, error) {
 		}
 		delay := time.Duration(float64(n-prepaid-int(b.limiter.TokensAt(now))) / float64(b.limiter.Limit()) * float64(time.Second))
 		b.mu.Unlock()
-		timer := time.NewTimer(max(time.Microsecond, delay))
+		waitDur := max(time.Microsecond, delay)
+		if timer == nil {
+			timer = time.NewTimer(waitDur)
+		} else {
+			timer.Reset(waitDur)
+		}
 		select {
 		case <-timer.C:
 		case <-ctx.Done():
-			timer.Stop()
 			return time.Since(waitStart), ctx.Err()
 		}
 	}
@@ -145,35 +162,63 @@ type probeHTTPError struct{ status int }
 
 func (e *probeHTTPError) Error() string { return fmt.Sprintf("probe HTTP status %d", e.status) }
 
-func copyDownload(ctx context.Context, source io.Reader, quota int64, budget *Budget) (int64, time.Duration, error) {
-	buffer := make([]byte, 32<<10)
+func (b *Budget) copyStream(ctx context.Context, source io.Reader, quota int64) (int64, time.Duration, error) {
+	bufPtr := downloadBufPool.Get().(*[]byte)
+	buffer := *bufPtr
+	defer downloadBufPool.Put(bufPtr)
+
 	var total int64
+	var pendingDownloaded int64
 	var wait time.Duration
+	localCredit := 0
+
+	defer func() {
+		if pendingDownloaded > 0 {
+			b.downloaded.Add(pendingDownloaded)
+		}
+		if localCredit > 0 {
+			b.refund(localCredit)
+		}
+	}()
+
+	var maxBorrow int64
+	if b.limiter != nil {
+		maxBorrow = min(int64(256<<10), min(int64(b.limiter.Burst()), max(int64(1), b.bytesPerSecond/4)))
+	}
+
 	for total < quota {
 		if err := ctx.Err(); err != nil {
 			return total, wait, err
 		}
-		chunk := int64(len(buffer))
-		if budget.limiter != nil {
-			chunk = min(chunk, max(int64(1), budget.bytesPerSecond/20))
-		}
-		if quota-total < chunk {
-			chunk = quota - total
-		}
-		elapsed, chargeErr := budget.take(ctx, int(chunk))
-		wait += elapsed
-		if chargeErr != nil {
-			return total, wait, chargeErr
+		remaining := quota - total
+		chunk := min(int64(len(buffer)), remaining)
+		if b.limiter != nil {
+			if localCredit == 0 {
+				borrow := min(remaining, maxBorrow)
+				elapsed, chargeErr := b.take(ctx, int(borrow))
+				wait += elapsed
+				if chargeErr != nil {
+					return total, wait, chargeErr
+				}
+				localCredit = int(borrow)
+			}
+			chunk = min(chunk, int64(localCredit))
 		}
 		if err := ctx.Err(); err != nil {
-			budget.refund(int(chunk))
 			return total, wait, err
 		}
 		n, readErr := source.Read(buffer[:chunk])
-		total += int64(n)
-		budget.downloaded.Add(int64(n))
-		budget.refund(int(chunk) - n)
-
+		if n > 0 {
+			total += int64(n)
+			pendingDownloaded += int64(n)
+			if pendingDownloaded >= 256<<10 {
+				b.downloaded.Add(pendingDownloaded)
+				pendingDownloaded = 0
+			}
+			if b.limiter != nil {
+				localCredit -= n
+			}
+		}
 		if readErr != nil {
 			if ctx.Err() != nil && (errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF)) {
 				return total, wait, ctx.Err()
@@ -282,7 +327,7 @@ func measureDownload(ctx context.Context, client *http.Client, plan Plan, budget
 						err = errInvalidProbeSignature
 					} else {
 						responseValid = true
-						count, wait, err = copyDownload(sampleCtx, response.Body, remaining, budget)
+						count, wait, err = budget.copyStream(sampleCtx, response.Body, remaining)
 					}
 					response.Body.Close()
 				}

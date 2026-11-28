@@ -44,6 +44,8 @@ type ServiceResult struct {
 	MeasuredAt    time.Time `json:"measured_at"`
 	HTTPStatus    int       `json:"http_status,omitempty"`
 	FailureCode   string    `json:"failure_code,omitempty"`
+	Region        string    `json:"region,omitempty"`
+	Detail        string    `json:"detail,omitempty"`
 }
 
 type IPResult struct {

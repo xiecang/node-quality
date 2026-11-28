@@ -130,14 +130,11 @@ func Evaluate(ctx context.Context, nodes []codec.Node, plan Plan, budget *Budget
 			return nil, errors.New("target is absent from dependency graph")
 		}
 	}
-	currentFilter := [3]string{plan.Filter, plan.NameRegexContain, plan.NameRegexNotContain}
 	selector := plan.TargetSelector
-	if selector == nil || !plan.hasPreparedFilter || plan.preparedFilter != currentFilter {
+	if selector == nil || !plan.hasPreparedFilter || plan.preparedFilter != plan.Filter {
 		var err error
 		selector, err = filter.Compile(filter.Options{
-			Filter:              plan.Filter,
-			NameRegexContain:    plan.NameRegexContain,
-			NameRegexNotContain: plan.NameRegexNotContain,
+			Filter: plan.Filter,
 		})
 		if err != nil {
 			return nil, err
@@ -288,22 +285,57 @@ func evaluateNodeWithControl(ctx context.Context, node codec.Node, dial engine.D
 
 	if plan.Profile == "services" {
 		report.Status = Pass
-		report.FreshUntil = time.Now().Add(2 * time.Hour)
+		now := time.Now()
 		serviceEvidence := plan.ServiceEvidence[node.Key]
 		names := make([]string, 0, len(plan.ServiceChecks))
 		for name := range plan.ServiceChecks {
 			names = append(names, name)
 		}
 		sort.Strings(names)
+		type serviceJob struct {
+			name  string
+			check ServiceCheck
+		}
+		var pending []serviceJob
 		for _, name := range names {
 			check := plan.ServiceChecks[name]
 			previous := serviceEvidence[name]
-			if previous.CheckRevision == ServiceCheckRevision(check) && !previous.MeasuredAt.IsZero() && time.Now().Before(previous.MeasuredAt.Add(2*time.Hour)) {
+			if isReusableServiceResult(previous, check, now, plan.ServiceCacheTTL) {
 				report.Services[name] = previous
 			} else {
-				report.Services[name] = checkOptionalService(ctx, client, check, plan.ProbeTimeout)
+				pending = append(pending, serviceJob{name: name, check: check})
 			}
-			report.FreshUntil = minTimeEvidence(report.FreshUntil, report.Services[name].MeasuredAt.Add(2*time.Hour))
+		}
+		if len(pending) > 0 {
+			workers := min(maxServiceConcurrency, len(pending))
+			jobs := make(chan serviceJob, len(pending))
+			for _, job := range pending {
+				jobs <- job
+			}
+			close(jobs)
+			var mu sync.Mutex
+			var wg sync.WaitGroup
+			for i := 0; i < workers; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for job := range jobs {
+						res := checkOptionalService(ctx, client, job.check, plan.ProbeTimeout)
+						mu.Lock()
+						report.Services[job.name] = res
+						mu.Unlock()
+					}
+				}()
+			}
+			wg.Wait()
+		}
+		if plan.ServiceCacheTTL > 0 {
+			report.FreshUntil = now.Add(plan.ServiceCacheTTL)
+			for _, name := range names {
+				if !report.Services[name].MeasuredAt.IsZero() {
+					report.FreshUntil = minTimeEvidence(report.FreshUntil, report.Services[name].MeasuredAt.Add(plan.ServiceCacheTTL))
+				}
+			}
 		}
 		return
 	}
@@ -514,6 +546,16 @@ func evaluateNodeWithControl(ctx context.Context, node codec.Node, dial engine.D
 		}
 	}
 	return
+}
+
+func isReusableServiceResult(previous ServiceResult, check ServiceCheck, now time.Time, cacheTTL time.Duration) bool {
+	if previous.CheckRevision != ServiceCheckRevision(check) || previous.MeasuredAt.IsZero() {
+		return false
+	}
+	if cacheTTL > 0 && !now.Before(previous.MeasuredAt.Add(cacheTTL)) {
+		return false
+	}
+	return true
 }
 
 func minTimeEvidence(a, b time.Time) time.Time {

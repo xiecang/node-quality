@@ -156,7 +156,28 @@ func measureStream(parent context.Context, dial engine.DialContext, plan Plan, p
 			return streamFrame{}, err
 		}
 	}
+	var closeOnce sync.Once
+	rawClose := closeStream
+	closeStream = func() { closeOnce.Do(rawClose) }
 	defer closeStream()
+	isWS := protocol == "websocket"
+	var (
+		watchMu      sync.Mutex
+		watchArmed   bool
+		watchFired   bool
+		watchdog     *time.Timer
+		watchIgnored chan struct{}
+	)
+	if !isWS {
+		stopParent := context.AfterFunc(ctx, closeStream)
+		defer stopParent()
+		watchIgnored = make(chan struct{}, 1)
+		defer func() {
+			if watchdog != nil {
+				watchdog.Stop()
+			}
+		}()
+	}
 	last := time.Now()
 	idleUntil := time.Time{}
 	for {
@@ -173,12 +194,55 @@ func measureStream(parent context.Context, dial engine.DialContext, plan Plan, p
 		if idleUntil.After(time.Now()) {
 			deadline = idleUntil.Add(10 * time.Second)
 		}
-		readCtx, readCancel := context.WithDeadline(ctx, deadline)
-		stop := context.AfterFunc(readCtx, closeStream)
-		frame, err := next(readCtx)
-		readErr := readCtx.Err()
-		stop()
-		readCancel()
+		var frame streamFrame
+		var err error
+		var readErr error
+		if isWS {
+			readCtx, readCancel := context.WithDeadline(ctx, deadline)
+			frame, err = next(readCtx)
+			readErr = readCtx.Err()
+			readCancel()
+		} else {
+			waitFor := max(time.Millisecond, time.Until(deadline))
+			watchMu.Lock()
+			watchArmed = true
+			watchFired = false
+			if watchdog == nil {
+				watchdog = time.AfterFunc(waitFor, func() {
+					watchMu.Lock()
+					if !watchArmed {
+						watchMu.Unlock()
+						watchIgnored <- struct{}{}
+						return
+					}
+					watchArmed = false
+					watchFired = true
+					watchMu.Unlock()
+					closeStream()
+				})
+			} else {
+				watchdog.Reset(waitFor)
+			}
+			watchMu.Unlock()
+			frame, err = next(ctx)
+			watchMu.Lock()
+			watchArmed = false
+			stopped := watchdog.Stop()
+			didTimeout := watchFired
+			watchMu.Unlock()
+			if !stopped && !didTimeout {
+				// Drain the callback already dispatched for this iteration before resetting in the next round.
+				<-watchIgnored
+			}
+			if didTimeout {
+				readErr = context.DeadlineExceeded
+				if err == nil {
+					err = context.DeadlineExceeded
+				}
+			} else if ctx.Err() != nil {
+				readErr = ctx.Err()
+			}
+		}
 		if err != nil {
 			if stage == "idle" && !time.Now().Before(idleUntil) {
 				stage = "resume"

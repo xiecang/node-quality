@@ -14,6 +14,7 @@ import (
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/include"
+	sblog "github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
 	sj "github.com/sagernet/sing/common/json"
@@ -45,6 +46,7 @@ var singBoxAllowedTypes = map[string]bool{
 }
 
 var sensitiveKeyPattern = regexp.MustCompile(`(?i)("?(?:private[_-]key|preshared[_-]key)"?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;)}\]]+)`)
+var nodeKeyHexPattern = regexp.MustCompile(`\b[0-9a-f]{64}\b`)
 
 func sanitizeEngineError(err error) error {
 	if err == nil {
@@ -95,28 +97,39 @@ func validateWireGuardEndpoints(endpoints []option.Endpoint) error {
 	return nil
 }
 
-func closeSingBox(instance *box.Box, endpoints []adapter.Endpoint) error {
+func closeSingBox(instance *box.Box, unstartedEndpoints []adapter.Endpoint) error {
 	var err error
-	for _, endpoint := range endpoints {
-		if e := endpoint.Close(); e != nil && !errors.Is(e, os.ErrClosed) && !errors.Is(e, net.ErrClosed) {
+	if instance != nil {
+		if e := instance.Close(); e != nil && !errors.Is(e, os.ErrClosed) && !errors.Is(e, net.ErrClosed) {
 			err = errors.Join(err, e)
 		}
 	}
-	if instance != nil {
-		if e := instance.Close(); e != nil && !errors.Is(e, os.ErrClosed) && !errors.Is(e, net.ErrClosed) {
+	if len(unstartedEndpoints) > 0 {
+		scope := adapter.NewScope(context.Background(), sblog.NewNOPFactory().Logger())
+		for _, endpoint := range unstartedEndpoints {
+			if closer, ok := endpoint.(interface{ Close() error }); ok {
+				if e := closer.Close(); e != nil && !errors.Is(e, os.ErrClosed) && !errors.Is(e, net.ErrClosed) {
+					err = errors.Join(err, e)
+				}
+				continue
+			}
+			// sing-box 1.14.6 registers WireGuard endpoint cleanup during StartStateInitialize;
+			// unstarted instances (e.g. CheckSingBox or failed box.New) must bind and close that scope
+			// to avoid leaking gVisor TCP processors.
+			if endpoint.Type() == "wireguard" {
+				_ = endpoint.Start(adapter.StartStateInitialize, scope)
+			}
+		}
+		if e := scope.Close(); e != nil && !errors.Is(e, os.ErrClosed) && !errors.Is(e, net.ErrClosed) {
 			err = errors.Join(err, e)
 		}
 	}
 	return err
 }
 
-func startSingBoxSubset(ctx context.Context, nodes []codec.Node) (*box.Box, []adapter.Endpoint, error) {
+func startSingBoxMaps(ctx context.Context, outbounds, rawEndpoints []map[string]any) (*box.Box, []adapter.Endpoint, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
-	}
-	outbounds, rawEndpoints, err := codec.EncodeSingBoxNodes(nodes, codec.RuntimeNames(nodes))
-	if err != nil {
-		return nil, nil, sanitizeEngineError(err)
 	}
 	doc := map[string]any{
 		"outbounds": outbounds,
@@ -153,7 +166,38 @@ func startSingBoxSubset(ctx context.Context, nodes []codec.Node) (*box.Box, []ad
 		_ = closeSingBox(instance, endpoints)
 		return nil, nil, sanitizeEngineError(fmt.Errorf("start native sing-box: %w", err))
 	}
-	return instance, endpoints, nil
+	// Once started, instance.Close() owns every endpoint cleanup via sing-box's lifecycle scope.
+	return instance, nil, nil
+}
+
+type singBoxEncodedCache struct {
+	outboundsByTag map[string]map[string]any
+	endpointsByTag map[string]map[string]any
+	knownKeys      map[string]bool
+}
+
+func (c *singBoxEncodedCache) slice(nodes []codec.Node) ([]map[string]any, []map[string]any) {
+	outbounds := make([]map[string]any, 0, len(nodes))
+	var endpoints []map[string]any
+	addedOut := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		if ep, ok := c.endpointsByTag[n.Key]; ok {
+			endpoints = append(endpoints, ep)
+			continue
+		}
+		if cfg, ok := c.outboundsByTag[n.Key]; ok && !addedOut[n.Key] {
+			// Include internal helper outbound (e.g. ShadowTLS transport) if referenced by detour.
+			if detour, _ := cfg["detour"].(string); detour != "" && !c.knownKeys[detour] {
+				if helper, ok := c.outboundsByTag[detour]; ok && !addedOut[detour] {
+					addedOut[detour] = true
+					outbounds = append(outbounds, helper)
+				}
+			}
+			addedOut[n.Key] = true
+			outbounds = append(outbounds, cfg)
+		}
+	}
+	return outbounds, endpoints
 }
 
 func (b *Batch) openSingBox(ctx context.Context, nodes []codec.Node) error {
@@ -220,7 +264,101 @@ func (b *Batch) openSingBox(ctx context.Context, nodes []codec.Node) error {
 		return nil
 	}
 
-	instance, endpoints, err := startSingBoxSubset(ctx, usable)
+	closureNodes := func(subset []codec.Node, pool []codec.Node) []codec.Node {
+		needed := make(map[string]bool, len(subset))
+		var mark func(string)
+		mark = func(key string) {
+			if needed[key] {
+				return
+			}
+			needed[key] = true
+			for _, dep := range byKey[key].Dependencies {
+				mark(dep)
+			}
+		}
+		for _, n := range subset {
+			mark(n.Key)
+		}
+		out := make([]codec.Node, 0, len(needed))
+		for _, n := range pool {
+			if needed[n.Key] {
+				out = append(out, n)
+			}
+		}
+		return out
+	}
+
+	// Convert all usable nodes to sing-box maps once per batch, caching them for reuse
+	// across initial start, failure isolation, and final healthy startup.
+	cache := &singBoxEncodedCache{
+		outboundsByTag: make(map[string]map[string]any, len(usable)),
+		endpointsByTag: make(map[string]map[string]any),
+		knownKeys:      seenUsable,
+	}
+	indexEncoded := func(outs, eps []map[string]any) {
+		for _, o := range outs {
+			if tag, _ := o["tag"].(string); tag != "" {
+				cache.outboundsByTag[tag] = o
+			}
+		}
+		for _, e := range eps {
+			if tag, _ := e["tag"].(string); tag != "" {
+				cache.endpointsByTag[tag] = e
+			}
+		}
+	}
+	allOut, allEp, convErr := codec.EncodeSingBoxNodes(usable, codec.RuntimeNames(usable))
+	if convErr == nil {
+		indexEncoded(allOut, allEp)
+	} else {
+		// Isolate conversion-only failures per node before touching sing-box runtime.
+		converted := make([]codec.Node, 0, len(usable))
+		for _, n := range usable {
+			cl := closureNodes([]codec.Node{n}, usable)
+			outs, eps, e := codec.EncodeSingBoxNodes(cl, codec.RuntimeNames(cl))
+			if e != nil {
+				b.failures[n.Key] = sanitizeEngineError(e)
+				continue
+			}
+			indexEncoded(outs, eps)
+			converted = append(converted, n)
+		}
+		usable = converted
+		if len(usable) == 0 {
+			return nil
+		}
+	}
+
+	startCached := func(subset []codec.Node) (*box.Box, []adapter.Endpoint, error) {
+		outs, eps := cache.slice(subset)
+		return startSingBoxMaps(ctx, outs, eps)
+	}
+
+	var closureErr func(string) error
+	closureErr = func(key string) error {
+		if e := b.failures[key]; e != nil {
+			return e
+		}
+		for _, dep := range byKey[key].Dependencies {
+			if e := closureErr(dep); e != nil {
+				b.failures[key] = e
+				return e
+			}
+		}
+		return nil
+	}
+
+	filterHealthy := func(pool []codec.Node) []codec.Node {
+		healthy := make([]codec.Node, 0, len(pool))
+		for _, n := range pool {
+			if closureErr(n.Key) == nil {
+				healthy = append(healthy, n)
+			}
+		}
+		return healthy
+	}
+
+	instance, endpoints, err := startCached(usable)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -230,92 +368,84 @@ func (b *Batch) openSingBox(ctx context.Context, nodes []codec.Node) error {
 			return nil
 		}
 
-		closureNodes := func(subset []codec.Node) []codec.Node {
-			needed := make(map[string]bool, len(subset))
-			var mark func(string)
-			mark = func(key string) {
-				if needed[key] {
-					return
-				}
-				needed[key] = true
-				for _, dep := range byKey[key].Dependencies {
-					mark(dep)
-				}
+		// Fast path: sing-box errors usually cite the failing outbound/endpoint tag (64-hex node key).
+		// Verify mentioned keys directly before falling back to binary search.
+		isolatedDirect := false
+		for _, candidate := range nodeKeyHexPattern.FindAllString(err.Error(), 4) {
+			if !seenUsable[candidate] || b.failures[candidate] != nil {
+				continue
 			}
-			for _, n := range subset {
-				mark(n.Key)
+			cl := closureNodes([]codec.Node{byKey[candidate]}, usable)
+			inst, eps, subErr := startCached(cl)
+			_ = closeSingBox(inst, eps)
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-			out := make([]codec.Node, 0, len(needed))
-			for _, n := range usable {
-				if needed[n.Key] {
-					out = append(out, n)
-				}
+			if subErr != nil {
+				b.failures[candidate] = subErr
+				isolatedDirect = true
 			}
-			return out
+		}
+		if isolatedDirect {
+			remaining := filterHealthy(usable)
+			if len(remaining) == 0 {
+				return nil
+			}
+			instance, endpoints, err = startCached(remaining)
+			if err == nil {
+				usable = remaining
+			} else if ctx.Err() != nil {
+				return ctx.Err()
+			} else {
+				usable = remaining
+			}
 		}
 
-		var isolate func(candidates []codec.Node, rootFailed bool)
-		isolate = func(candidates []codec.Node, rootFailed bool) {
-			if len(candidates) == 0 || ctx.Err() != nil {
-				return
-			}
-			if !rootFailed {
-				closure := closureNodes(candidates)
-				inst, eps, subErr := startSingBoxSubset(ctx, closure)
-				_ = closeSingBox(inst, eps)
-				if subErr == nil || ctx.Err() != nil {
-					return
-				}
-				if len(candidates) == 1 {
-					b.failures[candidates[0].Key] = subErr
-					return
-				}
-			} else if len(candidates) == 1 {
-				closure := closureNodes(candidates)
-				inst, eps, subErr := startSingBoxSubset(ctx, closure)
-				_ = closeSingBox(inst, eps)
-				if subErr != nil && ctx.Err() == nil {
-					b.failures[candidates[0].Key] = subErr
-				}
-				return
-			}
-			mid := len(candidates) / 2
-			isolate(candidates[:mid], false)
-			isolate(candidates[mid:], false)
-		}
-		isolate(usable, true)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-
-		var closureErr func(string) error
-		closureErr = func(key string) error {
-			if e := b.failures[key]; e != nil {
-				return e
-			}
-			for _, dep := range byKey[key].Dependencies {
-				if e := closureErr(dep); e != nil {
-					b.failures[key] = e
-					return e
-				}
-			}
-			return nil
-		}
-
-		healthy := make([]codec.Node, 0, len(usable))
-		for _, n := range usable {
-			if closureErr(n.Key) == nil {
-				healthy = append(healthy, n)
-			}
-		}
-		if len(healthy) == 0 {
-			return nil
-		}
-		instance, endpoints, err = startSingBoxSubset(ctx, healthy)
 		if err != nil {
-			return err
+			var isolate func(candidates []codec.Node, rootFailed bool)
+			isolate = func(candidates []codec.Node, rootFailed bool) {
+				if len(candidates) == 0 || ctx.Err() != nil {
+					return
+				}
+				if !rootFailed {
+					cl := closureNodes(candidates, usable)
+					inst, eps, subErr := startCached(cl)
+					_ = closeSingBox(inst, eps)
+					if subErr == nil || ctx.Err() != nil {
+						return
+					}
+					if len(candidates) == 1 {
+						b.failures[candidates[0].Key] = subErr
+						return
+					}
+				} else if len(candidates) == 1 {
+					cl := closureNodes(candidates, usable)
+					inst, eps, subErr := startCached(cl)
+					_ = closeSingBox(inst, eps)
+					if subErr != nil && ctx.Err() == nil {
+						b.failures[candidates[0].Key] = subErr
+					}
+					return
+				}
+				mid := len(candidates) / 2
+				isolate(candidates[:mid], false)
+				isolate(candidates[mid:], false)
+			}
+			isolate(usable, true)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+
+			healthy := filterHealthy(usable)
+			if len(healthy) == 0 {
+				return nil
+			}
+			instance, endpoints, err = startCached(healthy)
+			if err != nil {
+				return err
+			}
+			usable = healthy
 		}
-		usable = healthy
 	}
 
 	b.box = instance
@@ -335,19 +465,7 @@ func (b *Batch) openSingBox(ctx context.Context, nodes []codec.Node) error {
 // CheckSingBox constructs (without starting listeners) a full sing-box configuration to verify schema and rule validity.
 func CheckSingBox(ctx context.Context, content []byte) error {
 	ctx = include.Context(service.ExtendContext(ctx))
-	var shape struct {
-		Route struct {
-			Rules []struct{}
-		}
-	}
-	if err := sj.UnmarshalContext(ctx, content, &shape); err != nil {
-		return sanitizeEngineError(err)
-	}
 	var options option.Options
-	if count := min(len(shape.Route.Rules), 16384); count > 0 {
-		options.Route = &option.RouteOptions{Rules: make([]option.Rule, 0, count)}
-	}
-	shape.Route.Rules = nil
 	if err := sj.UnmarshalContext(ctx, content, &options); err != nil {
 		return sanitizeEngineError(err)
 	}

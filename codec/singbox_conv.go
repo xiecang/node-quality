@@ -10,23 +10,6 @@ import (
 	"strings"
 )
 
-var allowedClashFieldsByType = map[string]string{
-	"direct":    "",
-	"http":      "username tls skip-cert-verify servername sni alpn client-fingerprint disable-sni reality-opts ech-opts",
-	"socks5":    "username tls skip-cert-verify servername sni alpn client-fingerprint disable-sni reality-opts ech-opts",
-	"ss":        "cipher udp-over-tcp udp-over-tcp-version plugin plugin-opts client-fingerprint smux",
-	"vmess":     "uuid alterId cipher global-padding authenticated-length packet-encoding packet_encoding network ws-opts ws-headers grpc-opts h2-opts http-opts tls skip-cert-verify servername sni alpn client-fingerprint disable-sni reality-opts ech-opts smux",
-	"vless":     "uuid flow encryption packet-encoding packet_encoding network ws-opts ws-headers grpc-opts h2-opts http-opts tls skip-cert-verify servername sni alpn client-fingerprint disable-sni reality-opts ech-opts smux",
-	"trojan":    "network ws-opts ws-headers grpc-opts h2-opts http-opts tls skip-cert-verify servername sni alpn client-fingerprint disable-sni reality-opts ech-opts smux",
-	"hysteria":  "ports hop-interval up down auth-str auth_str ca-str ca_str protocol obfs recv-window recv_window recv-window-conn recv_window_conn disable_mtu_discovery tls skip-cert-verify servername sni alpn client-fingerprint disable-sni reality-opts ech-opts",
-	"hysteria2": "ports hop-interval up down obfs obfs-password tls skip-cert-verify servername sni alpn client-fingerprint disable-sni reality-opts ech-opts",
-	"tuic":      "uuid ip congestion-controller udp-relay-mode udp-over-stream reduce-rtt heartbeat-interval tls skip-cert-verify servername sni alpn client-fingerprint disable-sni reality-opts ech-opts",
-	"anytls":    "idle-session-check-interval idle-session-timeout min-idle-session tls skip-cert-verify servername sni alpn client-fingerprint disable-sni reality-opts ech-opts",
-	"wireguard": "ip ipv6 public-key pre-shared-key private-key reserved peers mtu",
-	"snell":     "psk version reuse obfs-opts",
-	"ssh":       "username private-key private-key-passphrase host-key host-key-algorithms client-version",
-}
-
 func convertClashNodeToSingBox(tag string, rawConfig map[string]any) (outbounds []map[string]any, endpoint map[string]any, err error) {
 	c := CloneMap(rawConfig)
 	delete(c, "__type")
@@ -34,7 +17,7 @@ func convertClashNodeToSingBox(tag string, rawConfig map[string]any) (outbounds 
 		return nil, nil, err
 	}
 	kind, _ := c["type"].(string)
-	extraAllowed, supported := allowedClashFieldsByType[kind]
+	allowed, supported := clashAllowedFieldsByType[kind]
 	if !supported {
 		return nil, nil, fmt.Errorf("Clash protocol %q has no sing-box mapping", kind)
 	}
@@ -43,11 +26,10 @@ func convertClashNodeToSingBox(tag string, rawConfig map[string]any) (outbounds 
 			return nil, nil, fmt.Errorf("Clash field %q has no lossless sing-box mapping", legacy)
 		}
 	}
-	allowed := " name type server port password dialer-proxy udp tfo mptcp hidden " + extraAllowed + " "
-	for field, value := range c {
-		if !strings.Contains(allowed, " "+field+" ") && !emptyScalar(value) {
-			return nil, nil, fmt.Errorf("Clash %s field %q cannot be represented in sing-box", kind, field)
-		}
+	if err := allowed.checkMap(c, func(field string) error {
+		return fmt.Errorf("Clash %s field %q cannot be represented in sing-box", kind, field)
+	}); err != nil {
+		return nil, nil, err
 	}
 	if kind == "direct" {
 		return []map[string]any{{"type": "direct", "tag": tag}}, nil, nil
@@ -95,7 +77,7 @@ func convertClashNodeToSingBox(tag string, rawConfig map[string]any) (outbounds 
 
 	switch kind {
 	case "http", "socks5":
-		out["type"] = map[string]string{"http": "http", "socks5": "socks"}[kind]
+		out["type"] = clashSimpleProxyTypes[kind]
 		if user, _ := strOpt(c, "username"); user != "" {
 			out["username"] = user
 		}
@@ -427,7 +409,7 @@ func convertClashNodeToSingBox(tag string, rawConfig map[string]any) (outbounds 
 			if !ok {
 				return nil, nil, errors.New("invalid Snell obfs-opts")
 			}
-			if err := checkMapKeys(obfsMap, "mode host", "snell.obfs-opts"); err != nil {
+			if err := checkClashSubKeys(obfsMap, clashSubKeySets["snell.obfs-opts"], "snell.obfs-opts"); err != nil {
 				return nil, nil, err
 			}
 			mode, _ := strOpt(obfsMap, "mode")
@@ -503,7 +485,7 @@ func convertClashTLSToSingBox(c map[string]any, forceEnabled bool) (map[string]a
 		if !ok {
 			return nil, errors.New("invalid reality-opts")
 		}
-		if err := checkMapKeys(rm, "public-key short-id", "reality-opts"); err != nil {
+		if err := checkClashSubKeys(rm, clashSubKeySets["reality-opts"], "reality-opts"); err != nil {
 			return nil, err
 		}
 		pk, _ := strOpt(rm, "public-key")
@@ -521,7 +503,7 @@ func convertClashTLSToSingBox(c map[string]any, forceEnabled bool) (map[string]a
 		if !ok {
 			return nil, errors.New("invalid ech-opts")
 		}
-		if err := checkMapKeys(em, "enable config query-server-name", "ech-opts"); err != nil {
+		if err := checkClashSubKeys(em, clashSubKeySets["ech-opts"], "ech-opts"); err != nil {
 			return nil, err
 		}
 		en, err := boolOpt(em, "enable")
@@ -588,7 +570,7 @@ func convertClashSmuxToSingBox(raw any) (map[string]any, error) {
 	if !ok {
 		return nil, errors.New("invalid smux configuration")
 	}
-	if err := checkMapKeys(m, "enabled protocol max-connections min-streams max-streams padding brutal-opts", "smux"); err != nil {
+	if err := checkClashSubKeys(m, clashSubKeySets["smux"], "smux"); err != nil {
 		return nil, err
 	}
 	enabled, err := boolOpt(m, "enabled")
@@ -630,7 +612,7 @@ func convertClashSmuxToSingBox(raw any) (map[string]any, error) {
 		if !ok {
 			return nil, errors.New("invalid smux.brutal-opts")
 		}
-		if err := checkMapKeys(bm, "enabled up down", "smux.brutal-opts"); err != nil {
+		if err := checkClashSubKeys(bm, clashSubKeySets["smux.brutal-opts"], "smux.brutal-opts"); err != nil {
 			return nil, err
 		}
 		bEnabled, err := boolOpt(bm, "enabled")
@@ -672,7 +654,7 @@ func convertClashTransportToSingBox(c map[string]any) (map[string]any, error) {
 		if !ok {
 			return nil, errors.New("invalid ws-opts")
 		}
-		if err := checkMapKeys(wsOpts, "path headers max-early-data early-data-header-name v2ray-http-upgrade v2ray-http-upgrade-fast-open", "ws-opts"); err != nil {
+		if err := checkClashSubKeys(wsOpts, clashSubKeySets["ws-opts"], "ws-opts"); err != nil {
 			return nil, err
 		}
 	}
@@ -683,7 +665,7 @@ func convertClashTransportToSingBox(c map[string]any) (map[string]any, error) {
 		if !ok {
 			return nil, errors.New("invalid grpc-opts")
 		}
-		if err := checkMapKeys(grpcOpts, "grpc-service-name", "grpc-opts"); err != nil {
+		if err := checkClashSubKeys(grpcOpts, clashSubKeySets["grpc-opts"], "grpc-opts"); err != nil {
 			return nil, err
 		}
 	}
@@ -694,7 +676,7 @@ func convertClashTransportToSingBox(c map[string]any) (map[string]any, error) {
 		if !ok {
 			return nil, errors.New("invalid h2-opts")
 		}
-		if err := checkMapKeys(h2Opts, "host path", "h2-opts"); err != nil {
+		if err := checkClashSubKeys(h2Opts, clashSubKeySets["h2-opts"], "h2-opts"); err != nil {
 			return nil, err
 		}
 	}
@@ -705,7 +687,7 @@ func convertClashTransportToSingBox(c map[string]any) (map[string]any, error) {
 		if !ok {
 			return nil, errors.New("invalid http-opts")
 		}
-		if err := checkMapKeys(httpOpts, "headers method path", "http-opts"); err != nil {
+		if err := checkClashSubKeys(httpOpts, clashSubKeySets["http-opts"], "http-opts"); err != nil {
 			return nil, err
 		}
 	}
@@ -824,7 +806,7 @@ func convertClashShadowTLSToSingBox(tag string, c, ssOut map[string]any, tfo, mp
 		if !ok {
 			return nil, errors.New("invalid shadow-tls plugin-opts")
 		}
-		if err := checkMapKeys(opts, "host password version alpn skip-cert-verify", "plugin-opts"); err != nil {
+		if err := checkClashSubKeys(opts, clashSubKeySets["plugin-opts.stls"], "plugin-opts"); err != nil {
 			return nil, err
 		}
 	}
@@ -891,7 +873,7 @@ func applyClashSSPluginToSingBox(plugin string, rawOpts any, out map[string]any)
 	}
 	switch plugin {
 	case "obfs":
-		if err := checkMapKeys(opts, "mode host", "plugin-opts"); err != nil {
+		if err := checkClashSubKeys(opts, clashSubKeySets["plugin-opts.obfs"], "plugin-opts"); err != nil {
 			return err
 		}
 		out["plugin"] = "obfs-local"
@@ -907,7 +889,7 @@ func applyClashSSPluginToSingBox(plugin string, rawOpts any, out map[string]any)
 		}
 		return nil
 	case "v2ray-plugin":
-		if err := checkMapKeys(opts, "mode tls host path mux", "plugin-opts"); err != nil {
+		if err := checkClashSubKeys(opts, clashSubKeySets["plugin-opts.v2ray"], "plugin-opts"); err != nil {
 			return err
 		}
 		out["plugin"] = "v2ray-plugin"
@@ -976,7 +958,7 @@ func convertClashWireGuardToSingBox(tag string, c map[string]any) (map[string]an
 			if !emptyScalar(pm["ip"]) || !emptyScalar(pm["ipv6"]) {
 				return nil, errors.New("WireGuard peer IP fields cannot be mapped; use allowed-ips")
 			}
-			if err := checkMapKeys(pm, "server port public-key pre-shared-key allowed-ips allowed_ips reserved", "wireguard.peers"); err != nil {
+			if err := checkClashSubKeys(pm, clashSubKeySets["wireguard.peers"], "wireguard.peers"); err != nil {
 				return nil, err
 			}
 			peerPort, okPort, err := portOpt(pm, "port")
@@ -1065,15 +1047,6 @@ func clashPacketEncoding(c map[string]any) (string, error) {
 		}
 	}
 	return "", nil
-}
-
-func checkMapKeys(m map[string]any, allowed, scope string) error {
-	for k, v := range m {
-		if !strings.Contains(" "+allowed+" ", " "+k+" ") && !emptyScalar(v) {
-			return fmt.Errorf("Clash field \"%s.%s\" cannot be represented in sing-box", scope, k)
-		}
-	}
-	return nil
 }
 
 func strOpt(m map[string]any, key string) (string, bool) {

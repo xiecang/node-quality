@@ -1,6 +1,7 @@
 package codec
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -14,6 +15,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -112,6 +115,103 @@ func expandPipeSources(req SourceRequest) []SourceRequest {
 	return out
 }
 
+const (
+	spoolMemoryLimit    = 4 << 20
+	spoolWriterBufSize  = 64 << 10
+	maxSourceFetchConns = 4
+)
+
+// spoolStorage buffers serialized node JSON in memory up to 4 MiB and spills
+// transparently to a buffered temp file only when a source exceeds that threshold.
+type spoolStorage struct {
+	mem  []byte
+	file *os.File
+	bw   *bufio.Writer
+	size int64
+}
+
+func (st *spoolStorage) write(p []byte) (int64, error) {
+	offset := st.size
+	if st.file == nil && st.size+int64(len(p)) <= spoolMemoryLimit {
+		st.mem = append(st.mem, p...)
+		st.size += int64(len(p))
+		return offset, nil
+	}
+	if st.file == nil {
+		file, err := os.CreateTemp("", "node-quality-source-*")
+		if err != nil {
+			return 0, err
+		}
+		bw := bufio.NewWriterSize(file, spoolWriterBufSize)
+		if len(st.mem) > 0 {
+			if _, err := bw.Write(st.mem); err != nil {
+				_ = file.Close()
+				_ = os.Remove(file.Name())
+				return 0, err
+			}
+			st.mem = nil
+		}
+		st.file = file
+		st.bw = bw
+	}
+	if _, err := st.bw.Write(p); err != nil {
+		return 0, err
+	}
+	st.size += int64(len(p))
+	return offset, nil
+}
+
+func (st *spoolStorage) readAt(offset int64, size int) ([]byte, error) {
+	if st.file == nil {
+		if offset < 0 || offset+int64(size) > int64(len(st.mem)) {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return st.mem[offset : offset+int64(size)], nil
+	}
+	if st.bw.Buffered() > 0 {
+		if err := st.bw.Flush(); err != nil {
+			return nil, err
+		}
+	}
+	raw := make([]byte, size)
+	if _, err := st.file.ReadAt(raw, offset); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+func (st *spoolStorage) truncate(offset int64) error {
+	if st.file == nil {
+		st.mem = st.mem[:offset]
+		st.size = offset
+		return nil
+	}
+	if err := st.bw.Flush(); err != nil {
+		return err
+	}
+	if err := st.file.Truncate(offset); err != nil {
+		return err
+	}
+	if _, err := st.file.Seek(offset, 0); err != nil {
+		return err
+	}
+	st.bw.Reset(st.file)
+	st.size = offset
+	return nil
+}
+
+func (st *spoolStorage) close() {
+	if st.file != nil {
+		name := st.file.Name()
+		_ = st.file.Close()
+		_ = os.Remove(name)
+		st.file = nil
+		st.bw = nil
+	}
+	st.mem = nil
+	st.size = 0
+}
+
 type sourceSlot struct {
 	offset                int64
 	size                  int
@@ -123,7 +223,7 @@ type sourceSlot struct {
 }
 
 type sourceSpool struct {
-	file    *os.File
+	storage spoolStorage
 	slots   []sourceSlot
 	names   map[string][]int
 	bytes   int64
@@ -133,40 +233,113 @@ type sourceSpool struct {
 	err     error
 }
 
+type prefetchedContent struct {
+	content []byte
+	err     error
+	loaded  bool
+}
+
 func loadSourcesInternal(ctx context.Context, requests []SourceRequest, client *http.Client, emit func([]Node) error, partial, strict bool) (SourceSummary, error) {
 	if len(requests) == 0 || len(requests) > 64 {
 		return SourceSummary{}, errors.New("expected 1..64 sources")
 	}
-	file, err := os.CreateTemp("", "node-quality-source-*")
-	if err != nil {
-		return SourceSummary{}, err
-	}
-	defer os.Remove(file.Name())
-	defer file.Close()
 
-	spool := sourceSpool{file: file, names: map[string][]int{}, strict: strict}
+	spool := sourceSpool{names: map[string][]int{}, strict: strict}
+	defer spool.storage.close()
 	totalBytes, allowEmpty := 0, false
+
+	type preparedReq struct {
+		source         string
+		result         SourceResult
+		client         *http.Client
+		closeTransport func()
+		empty          bool
+		prefetched     prefetchedContent
+	}
+	prepared := make([]preparedReq, len(requests))
+	defer func() {
+		for i := range prepared {
+			if prepared[i].closeTransport != nil {
+				prepared[i].closeTransport()
+			}
+		}
+	}()
+
+	var fetchIndices []int
+	for index, request := range requests {
+		if err := ctx.Err(); err != nil {
+			return spool.summary, err
+		}
+		prepared[index].result = SourceResult{Index: index, Headers: http.Header{}}
+		source := strings.TrimSpace(request.Source)
+		prepared[index].source = source
+		if source == "empty" && !strict {
+			prepared[index].empty = true
+			continue
+		}
+		c, closeTransport, err := buildSourceClient(client, request, &prepared[index].result)
+		if err != nil {
+			return spool.summary, err
+		}
+		prepared[index].client = c
+		prepared[index].closeTransport = closeTransport
+		if request.AllowLocalFiles || isRemoteHTTPURL(source) || isInlineOrDataSource(source) {
+			fetchIndices = append(fetchIndices, index)
+		}
+	}
+
+	// Prefetch multiple independent top-level sources concurrently while preserving
+	// deterministic index-order decoding, rollback, and byte-budget semantics.
+	if len(fetchIndices) > 1 {
+		fetchCtx, cancelFetch := context.WithCancel(ctx)
+		defer cancelFetch()
+		var fetchedBytes atomic.Int64
+		jobs := make(chan int, len(fetchIndices))
+		for _, idx := range fetchIndices {
+			jobs <- idx
+		}
+		close(jobs)
+		workers := min(maxSourceFetchConns, len(fetchIndices))
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					addr := prepared[idx].source
+					if !isRemoteHTTPURL(addr) && !isInlineOrDataSource(addr) {
+						addr = filepath.Clean(addr)
+					}
+					content, err := readSourceContent(fetchCtx, addr, prepared[idx].client)
+					if fetchedBytes.Add(int64(len(content))) > MaxSourceBytes {
+						cancelFetch()
+					}
+					if err != nil && fetchCtx.Err() != nil && ctx.Err() == nil {
+						continue
+					}
+					prepared[idx].prefetched = prefetchedContent{content: content, err: err, loaded: true}
+				}
+			}()
+		}
+		wg.Wait()
+	}
 
 	for index, request := range requests {
 		if err := ctx.Err(); err != nil {
 			return spool.summary, err
 		}
-		result := SourceResult{Index: index, Headers: http.Header{}}
-		source := strings.TrimSpace(request.Source)
-		if source == "empty" && !strict {
+		item := &prepared[index]
+		if item.empty {
 			allowEmpty = true
-			spool.summary.Sources = append(spool.summary.Sources, result)
+			spool.summary.Sources = append(spool.summary.Sources, item.result)
 			continue
 		}
-		c, closeTransport, err := buildSourceClient(client, request, &result)
-		if err != nil {
-			return spool.summary, err
-		}
+		c := item.client
 		start, offset, before := len(spool.slots), spool.bytes, spool.summary
 		visited := map[string]bool{}
 
-		var load func(string, int, string) error
-		load = func(address string, depth int, path string) error {
+		var load func(string, int, string, *prefetchedContent) error
+		load = func(address string, depth int, path string, pre *prefetchedContent) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -182,9 +355,16 @@ func loadSourcesInternal(ctx context.Context, requests []SourceRequest, client *
 			visited[address] = true
 			defer delete(visited, address)
 
-			content, err := readSourceContent(ctx, address, c)
+			var content []byte
+			var err error
+			if pre != nil && pre.loaded {
+				content, err = pre.content, pre.err
+				pre.content = nil
+			} else {
+				content, err = readSourceContent(ctx, address, c)
+			}
 			totalBytes += len(content)
-			result.Bytes += len(content)
+			item.result.Bytes += len(content)
 			if totalBytes > MaxSourceBytes {
 				return fmt.Errorf("%w: sources and providers exceed 16MiB", errSourceBudget)
 			}
@@ -208,12 +388,69 @@ func loadSourcesInternal(ctx context.Context, requests []SourceRequest, client *
 				names = append(names, name)
 			}
 			sort.Strings(names)
+
+			type childSpec struct {
+				address    string
+				resolveErr error
+				prefetched prefetchedContent
+			}
+			children := make([]childSpec, len(names))
+			var childFetch []int
 			for childIndex, name := range names {
 				child, childErr := resolveProviderAddress(address, providers[name])
+				children[childIndex] = childSpec{address: child, resolveErr: childErr}
+				if childErr == nil && depth+1 <= 8 && (request.AllowLocalFiles || isRemoteHTTPURL(child) || isInlineOrDataSource(child)) {
+					norm := child
+					if !isRemoteHTTPURL(norm) && !isInlineOrDataSource(norm) {
+						norm = filepath.Clean(norm)
+					}
+					if !visited[norm] {
+						childFetch = append(childFetch, childIndex)
+					}
+				}
+			}
+			if len(childFetch) > 1 {
+				fetchCtx, cancelFetch := context.WithCancel(ctx)
+				var childBytes atomic.Int64
+				childBytes.Store(int64(totalBytes))
+				jobs := make(chan int, len(childFetch))
+				for _, idx := range childFetch {
+					jobs <- idx
+				}
+				close(jobs)
+				workers := min(maxSourceFetchConns, len(childFetch))
+				var wg sync.WaitGroup
+				for w := 0; w < workers; w++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for idx := range jobs {
+							addr := children[idx].address
+							if !isRemoteHTTPURL(addr) && !isInlineOrDataSource(addr) {
+								addr = filepath.Clean(addr)
+							}
+							data, e := readSourceContent(fetchCtx, addr, c)
+							if childBytes.Add(int64(len(data))) > MaxSourceBytes {
+								cancelFetch()
+							}
+							if e != nil && fetchCtx.Err() != nil && ctx.Err() == nil {
+								continue
+							}
+							children[idx].prefetched = prefetchedContent{content: data, err: e, loaded: true}
+						}
+					}()
+				}
+				wg.Wait()
+				cancelFetch()
+			}
+
+			for childIndex := range names {
+				spec := &children[childIndex]
 				childPath := fmt.Sprintf("%s/%d", path, childIndex)
 				cStart, cOffset, cBefore := len(spool.slots), spool.bytes, spool.summary
+				childErr := spec.resolveErr
 				if childErr == nil {
-					childErr = load(child, depth+1, childPath)
+					childErr = load(spec.address, depth+1, childPath, &spec.prefetched)
 				}
 				if childErr != nil {
 					if strict || fatalSourceError(ctx, childErr) {
@@ -232,8 +469,11 @@ func loadSourcesInternal(ctx context.Context, requests []SourceRequest, client *
 			return nil
 		}
 
-		err = load(source, 0, fmt.Sprint(index))
-		closeTransport()
+		err := load(item.source, 0, fmt.Sprint(index), &item.prefetched)
+		if item.closeTransport != nil {
+			item.closeTransport()
+			item.closeTransport = nil
+		}
 		if err != nil {
 			if strict || !partial || fatalSourceError(ctx, err) {
 				return spool.summary, err
@@ -242,11 +482,11 @@ func loadSourcesInternal(ctx context.Context, requests []SourceRequest, client *
 				return spool.summary, rbErr
 			}
 			spool.summary = before
-			result.Error = err.Error()
-			result.Headers = nil
-			spool.sourceFailure(fmt.Sprint(index), "source_failed", result.Error)
+			item.result.Error = err.Error()
+			item.result.Headers = nil
+			spool.sourceFailure(fmt.Sprint(index), "source_failed", item.result.Error)
 		}
-		spool.summary.Sources = append(spool.summary.Sources, result)
+		spool.summary.Sources = append(spool.summary.Sources, item.result)
 	}
 	return spool.finish(ctx, emit, allowEmpty)
 }
@@ -366,7 +606,7 @@ func (s *sourceSpool) add(config map[string]any, format Format) error {
 	if err := s.countEntry(); err != nil {
 		return err
 	}
-	node, err := NewNode(config, format)
+	node, err := newNodeOwned(config, format)
 	if err != nil {
 		s.diagnostic("invalid_node", err.Error())
 		return nil
@@ -383,8 +623,12 @@ func (s *sourceSpool) add(config map[string]any, format Format) error {
 	if s.bytes+int64(len(content)) > 64<<20 {
 		return fmt.Errorf("%w: source spool exceeds 64MiB", errSourceBudget)
 	}
+	offset, err := s.storage.write(content)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errSourceStorage, err)
+	}
 	slot := sourceSlot{
-		offset:     s.bytes,
+		offset:     offset,
 		size:       len(content),
 		name:       node.Name,
 		key:        node.Key,
@@ -392,9 +636,6 @@ func (s *sourceSpool) add(config map[string]any, format Format) error {
 		valid:      true,
 		hidden:     node.Hidden,
 		dependency: node.DialerRef(),
-	}
-	if _, err = s.file.Write(content); err != nil {
-		return fmt.Errorf("%w: %w", errSourceStorage, err)
 	}
 	s.bytes += int64(len(content))
 	s.names[slot.name] = append(s.names[slot.name], len(s.slots))
@@ -875,8 +1116,8 @@ func updateYAMLFlowState(line []byte, flowDepth *int, inSingle, inDouble *bool) 
 
 func (s *sourceSpool) node(i int) (Node, error) {
 	slot := s.slots[i]
-	raw := make([]byte, slot.size)
-	if _, err := s.file.ReadAt(raw, slot.offset); err != nil {
+	raw, err := s.storage.readAt(slot.offset, slot.size)
+	if err != nil {
 		return Node{}, err
 	}
 	var config map[string]any
@@ -1049,10 +1290,7 @@ func (s *sourceSpool) rollback(start int, offset int64) error {
 	}
 	s.slots = s.slots[:start]
 	s.bytes = offset
-	if err := s.file.Truncate(offset); err != nil {
-		return fmt.Errorf("%w: %w", errSourceStorage, err)
-	}
-	if _, err := s.file.Seek(offset, 0); err != nil {
+	if err := s.storage.truncate(offset); err != nil {
 		return fmt.Errorf("%w: %w", errSourceStorage, err)
 	}
 	return nil
@@ -1222,6 +1460,7 @@ func sourceURIConfig(line string) (map[string]any, bool, error) {
 type sourceTransport struct {
 	base     http.RoundTripper
 	ua       string
+	mu       sync.Mutex
 	result   *SourceResult
 	captured bool
 }
@@ -1231,13 +1470,17 @@ func (t *sourceTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	request.Header = req.Header.Clone()
 	request.Header.Set("User-Agent", t.ua)
 	response, err := t.base.RoundTrip(request)
-	if err == nil && response.StatusCode == http.StatusOK && !t.captured {
-		t.captured = true
-		for _, name := range []string{"Subscription-Userinfo", "Profile-Update-Interval", "Profile-Web-Page-Url", "Content-Disposition"} {
-			if v := response.Header.Get(name); len(v) <= 4096 && !strings.ContainsAny(v, "\r\n") && v != "" {
-				t.result.Headers.Set(name, v)
+	if err == nil && response.StatusCode == http.StatusOK {
+		t.mu.Lock()
+		if !t.captured {
+			t.captured = true
+			for _, name := range []string{"Subscription-Userinfo", "Profile-Update-Interval", "Profile-Web-Page-Url", "Content-Disposition"} {
+				if v := response.Header.Get(name); len(v) <= 4096 && !strings.ContainsAny(v, "\r\n") && v != "" {
+					t.result.Headers.Set(name, v)
+				}
 			}
 		}
+		t.mu.Unlock()
 	}
 	return response, err
 }

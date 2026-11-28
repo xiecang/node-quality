@@ -70,9 +70,7 @@ func TestDisplayNamesRegexAndPruneCompletePaths(t *testing.T) {
 	good := codec.Node{Key: "good", Name: "keep-good", Config: map[string]any{"type": "http", "server": "d.invalid", "port": 80}}
 
 	s, err := Compile(Options{
-		NameRegexContain:    "^keep-",
-		NameRegexNotContain: "blocked",
-		Filter:              `!relay or name contains "keep"`,
+		Filter: `raw_name matches "^keep-" && !(raw_name matches "blocked") && (!relay || name contains "keep")`,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -82,10 +80,9 @@ func TestDisplayNamesRegexAndPruneCompletePaths(t *testing.T) {
 		t.Fatalf("expected Prune to drop dependants of rejected entry, got %+v err=%v", pruned, err)
 	}
 
-	// Display override applies to `name` while `raw_name` and legacy regexes match original Name.
+	// Display override applies to `name` while `raw_name` matches original Name.
 	dispSelector, err := Compile(Options{
-		NameRegexContain: "^JP",
-		Filter:           `name startsWith "🇯🇵" and raw_name == "JP-raw"`,
+		Filter: `raw_name matches "^JP" and name startsWith "🇯🇵" and raw_name == "JP-raw"`,
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -15,7 +15,7 @@ import (
 	"github.com/coder/websocket"
 )
 
-var downloadPayload [32 << 10]byte
+var downloadPayload [128 << 10]byte
 
 func init() {
 	var seed [32]byte

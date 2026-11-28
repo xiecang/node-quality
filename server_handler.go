@@ -51,9 +51,7 @@ func ServerHandler(plan Plan, budget *Budget, probeOpts probe.Options) http.Hand
 		}
 		query := r.URL.Query()
 		output, diagnostics, err := convertInlineSource(content, codec.Format(query.Get("format")), filter.Options{
-			Filter:              query.Get("filter"),
-			NameRegexContain:    query.Get("name_regex_contain"),
-			NameRegexNotContain: query.Get("name_regex_not_contain"),
+			Filter: query.Get("filter"),
 		})
 		if err != nil {
 			w.Header().Set("Content-Type", "application/json")

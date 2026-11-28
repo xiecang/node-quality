@@ -1,8 +1,6 @@
 # 节点筛选语法参考
 
-`filter` 包采用两层筛选机制：
-1. **RE2 名称正则（`NameRegexContain` / `NameRegexNotContain`）**：使用 Go 标准库线性时间 `regexp`，始终匹配节点原始名称（`Node.Name`）。
-2. **结构化布尔表达式（`Filter`）**：基于 [`github.com/expr-lang/expr`](https://github.com/expr-lang/expr) 编译期强类型检查与字节码执行，单条表达式最大长度 4096 字节、AST 节点上限 256。
+`filter` 包统一采用基于 [`github.com/expr-lang/expr`](https://github.com/expr-lang/expr) 的强类型布尔表达式（`Filter`）：编译期完成字段与类型检查、字节码执行，单条表达式最大长度 4096 字节、AST 节点上限 256，并通过 `matches` 运算符原生支持 Go RE2 正则（可分别匹配展示名 `name` 或原始名称 `raw_name`）。
 
 ---
 

@@ -15,11 +15,14 @@ import (
 	"github.com/xiecang/node-quality/v2/filter"
 )
 
-const MetricVersion = 2
+const (
+	MetricVersion    = 2
+	MaxServiceChecks = 20
+)
 
 type ServiceCheck struct {
 	Kind string `json:"kind" yaml:"kind"`
-	URL  string `json:"url" yaml:"url"`
+	URL  string `json:"url,omitempty" yaml:"url,omitempty"`
 }
 
 type AIPlan struct {
@@ -39,14 +42,13 @@ type IPCacheKey struct {
 
 type Plan struct {
 	Filter              string                                                    `json:"filter,omitempty" yaml:"filter"`
-	NameRegexContain    string                                                    `json:"name_regex_contain,omitempty" yaml:"name_regex_contain"`
-	NameRegexNotContain string                                                    `json:"name_regex_not_contain,omitempty" yaml:"name_regex_not_contain"`
 	TargetSelector      *filter.Selector                                          `json:"-" yaml:"-"`
-	preparedFilter      [3]string                                                 `json:"-" yaml:"-"`
+	preparedFilter      string                                                    `json:"-" yaml:"-"`
 	hasPreparedFilter   bool                                                      `json:"-" yaml:"-"`
 	GeneralEvidence     map[string]Report                                         `json:"-" yaml:"-"`
 	ServiceEvidence     map[string]map[string]ServiceResult                       `json:"-" yaml:"-"`
 	ServiceChecks       map[string]ServiceCheck                                   `json:"service_checks,omitempty" yaml:"service_checks"`
+	ServiceCacheTTL     time.Duration                                             `json:"service_cache_ttl,omitempty" yaml:"service_cache_ttl"`
 	ExitIPURL           string                                                    `json:"exit_ip_url,omitempty" yaml:"exit_ip_url"`
 	LookupIP            func(context.Context, IPCacheKey) (IPResult, bool, error) `json:"-" yaml:"-"`
 	SaveIP              func(context.Context, IPResult) error                     `json:"-" yaml:"-"`
@@ -98,15 +100,13 @@ func PreparePlan(plan Plan) (Plan, error) {
 		return plan, err
 	}
 	selector, err := filter.Compile(filter.Options{
-		Filter:              plan.Filter,
-		NameRegexContain:    plan.NameRegexContain,
-		NameRegexNotContain: plan.NameRegexNotContain,
+		Filter: plan.Filter,
 	})
 	if err != nil {
 		return plan, err
 	}
 	plan.TargetSelector = selector
-	plan.preparedFilter = [3]string{plan.Filter, plan.NameRegexContain, plan.NameRegexNotContain}
+	plan.preparedFilter = plan.Filter
 	plan.hasPreparedFilter = true
 	return plan, nil
 }
@@ -123,6 +123,9 @@ func ValidatePlan(plan Plan) error {
 	}
 	if err := validateServiceChecks(plan); err != nil {
 		return err
+	}
+	if plan.ServiceCacheTTL < 0 || plan.ServiceCacheTTL > 7*24*time.Hour {
+		return errors.New("invalid service cache TTL")
 	}
 	if plan.Profile == "services" {
 		return nil
@@ -147,8 +150,8 @@ func ValidatePlan(plan Plan) error {
 }
 
 func validateServiceChecks(plan Plan) error {
-	if len(plan.ServiceChecks) > 8 {
-		return errors.New("at most eight optional service checks")
+	if len(plan.ServiceChecks) > MaxServiceChecks {
+		return errors.New("too many optional service checks")
 	}
 	names := make(map[string]bool, len(plan.ServiceChecks))
 	for name, check := range plan.ServiceChecks {
@@ -157,8 +160,15 @@ func validateServiceChecks(plan Plan) error {
 			return errors.New("duplicate or invalid service ID")
 		}
 		names[lower] = true
-		if check.Kind != "openai-mobile" && check.Kind != "http" && check.Kind != "imgur" && check.Kind != "anthropic" {
+		spec, ok := lookupServiceSpec(check.Kind)
+		if !ok {
 			return errors.New("unsupported service checker")
+		}
+		if check.URL == "" {
+			if spec.requireURL {
+				return errors.New("invalid service check URL")
+			}
+			continue
 		}
 		u, err := url.Parse(check.URL)
 		if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
@@ -220,7 +230,18 @@ func PlanRevision(p Plan) string {
 }
 
 func ServiceCheckRevision(check ServiceCheck) string {
-	sum := sha256.Sum256([]byte("service-check-v1\x00" + check.Kind + "\x00" + check.URL))
+	spec, ok := lookupServiceSpec(check.Kind)
+	version := "v1"
+	effectiveURL := check.URL
+	if ok {
+		if spec.version != "" {
+			version = spec.version
+		}
+		if effectiveURL == "" {
+			effectiveURL = spec.defaultURL
+		}
+	}
+	sum := sha256.Sum256([]byte("service-check-" + version + "\x00" + check.Kind + "\x00" + effectiveURL))
 	return hex.EncodeToString(sum[:])
 }
 

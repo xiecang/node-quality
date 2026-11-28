@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -105,18 +106,23 @@ func (b *Batch) openMihomo(nodes []codec.Node) error {
 	silenceMihomo()
 	proxies := make(map[string]mc.Proxy, len(nodes))
 	byKey := make(map[string]codec.Node, len(nodes))
+	var roots []codec.Node
+	var chained []codec.Node
+	seen := make(map[string]bool, len(nodes))
 	for _, n := range nodes {
 		byKey[n.Key] = n
+		if seen[n.Key] {
+			continue
+		}
+		seen[n.Key] = true
+		if len(n.Dependencies) == 0 {
+			roots = append(roots, n)
+		} else {
+			chained = append(chained, n)
+		}
 	}
-	var build func(string) (mc.Proxy, error)
-	build = func(key string) (mc.Proxy, error) {
-		if p, ok := proxies[key]; ok {
-			return p, nil
-		}
-		if err, failed := b.failures[key]; failed {
-			return nil, err
-		}
-		n := byKey[key]
+
+	parseOne := func(n codec.Node, options ...ma.ProxyOption) (mc.Proxy, error) {
 		config, err := codec.ClashConfig(n)
 		if err != nil {
 			return nil, sanitizeEngineError(err)
@@ -126,22 +132,17 @@ func (b *Batch) openMihomo(nodes []codec.Node) error {
 		}
 		delete(config, "tfo")
 		config["name"] = n.Key
-		var options []ma.ProxyOption
-		if len(n.Dependencies) > 1 {
-			return nil, fmt.Errorf("%s: only one dialer dependency is supported", key)
-		}
-		if len(n.Dependencies) == 1 {
-			dependency, err := build(n.Dependencies[0])
-			if err != nil {
-				return nil, err
-			}
+		if len(options) > 0 {
 			delete(config, "dialer-proxy")
-			options = append(options, ma.WithDialerForAPI(mihomoDialer{dependency}))
 		}
 		p, err := ma.ParseProxy(config, options...)
 		if err != nil {
-			return nil, sanitizeEngineError(fmt.Errorf("%s: construct Mihomo outbound: %w", key, err))
+			return nil, sanitizeEngineError(fmt.Errorf("%s: construct Mihomo outbound: %w", n.Key, err))
 		}
+		return p, nil
+	}
+
+	register := func(key string, p mc.Proxy) {
 		proxies[key] = p
 		b.proxies = append(b.proxies, p)
 		b.dialers[key] = func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -154,9 +155,77 @@ func (b *Batch) openMihomo(nodes []codec.Node) error {
 			}
 			return p.DialContext(ctx, metadata)
 		}
+	}
+
+	// Build dependency-free root nodes concurrently while registering them in deterministic order.
+	if len(roots) > 1 {
+		type builtRoot struct {
+			proxy mc.Proxy
+			err   error
+		}
+		results := make([]builtRoot, len(roots))
+		workers := min(min(runtime.GOMAXPROCS(0), 8), len(roots))
+		jobs := make(chan int, len(roots))
+		for i := range roots {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					p, err := parseOne(roots[idx])
+					results[idx] = builtRoot{proxy: p, err: err}
+				}
+			}()
+		}
+		wg.Wait()
+		for i, n := range roots {
+			if results[i].err != nil {
+				b.failures[n.Key] = results[i].err
+			} else {
+				register(n.Key, results[i].proxy)
+			}
+		}
+	} else if len(roots) == 1 {
+		p, err := parseOne(roots[0])
+		if err != nil {
+			b.failures[roots[0].Key] = err
+		} else {
+			register(roots[0].Key, p)
+		}
+	}
+
+	var build func(string) (mc.Proxy, error)
+	build = func(key string) (mc.Proxy, error) {
+		if p, ok := proxies[key]; ok {
+			return p, nil
+		}
+		if err, failed := b.failures[key]; failed {
+			return nil, err
+		}
+		n := byKey[key]
+		if len(n.Dependencies) > 1 {
+			return nil, fmt.Errorf("%s: only one dialer dependency is supported", key)
+		}
+		var options []ma.ProxyOption
+		if len(n.Dependencies) == 1 {
+			dependency, err := build(n.Dependencies[0])
+			if err != nil {
+				return nil, err
+			}
+			options = append(options, ma.WithDialerForAPI(mihomoDialer{dependency}))
+		}
+		p, err := parseOne(n, options...)
+		if err != nil {
+			return nil, err
+		}
+		register(key, p)
 		return p, nil
 	}
-	for _, n := range nodes {
+	for _, n := range chained {
 		if _, err := build(n.Key); err != nil {
 			b.failures[n.Key] = err
 		}
