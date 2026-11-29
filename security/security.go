@@ -8,8 +8,10 @@ import (
 )
 
 // Policy configures node transport security verification and normalization.
-// The zero value is permissive; use DefaultPolicy() to enforce encrypted transports
-// and strict TLS certificate verification.
+// The zero value is permissive; use DefaultPolicy() to enforce encrypted transports,
+// required TLS on TLS-capable protocols, and strict TLS certificate verification, or
+// UpgradePolicy() in measured ingestion pipelines to speculatively enable TLS on
+// non-TLS inputs before probing.
 type Policy struct {
 	// RequireEncryption enforces authenticated transport encryption (rejecting plaintext HTTP,
 	// unencrypted VLESS/SOCKS5, legacy Shadowsocks ciphers, and non-AEAD VMess).
@@ -18,15 +20,33 @@ type Policy struct {
 	// StrictTLS rejects (in Check) or rewrites to false (in Normalize) TLS certificate
 	// verification bypass keys (skip-cert-verify, skip_cert_verify, insecure, allowInsecure).
 	StrictTLS bool
+	// ForceTLS requires TLS in Check on TLS-capable protocols (http, socks5, vless,
+	// vmess, plus natively-TLS protocols).
+	ForceTLS bool
+	// UpgradeTLS causes Normalize to enable TLS on TLS-capable protocols (preserving
+	// existing TLS/REALITY parameters) instead of discarding non-TLS inputs outright.
+	// Use this only when downstream measurement probes and drops endpoints that do not
+	// complete a valid TLS handshake; leave false for stateless/unmeasured conversion.
+	UpgradeTLS bool
 }
 
-// DefaultPolicy returns the default encrypted security policy requiring both
-// transport encryption and strict TLS certificate verification.
+// DefaultPolicy returns the default encrypted security policy requiring transport
+// encryption, TLS on TLS-capable protocols, and strict TLS certificate verification
+// without speculatively upgrading unmeasured non-TLS inputs.
 func DefaultPolicy() Policy {
 	return Policy{
 		RequireEncryption: true,
 		StrictTLS:         true,
+		ForceTLS:          true,
 	}
+}
+
+// UpgradePolicy returns DefaultPolicy with UpgradeTLS enabled for measured ingestion
+// pipelines that probe upgraded TLS endpoints and discard failures.
+func UpgradePolicy() Policy {
+	p := DefaultPolicy()
+	p.UpgradeTLS = true
+	return p
 }
 
 // Check validates a node against DefaultPolicy (strict encryption and TLS verification).
@@ -53,48 +73,153 @@ func (p Policy) Check(node codec.Node) error {
 	if p.StrictTLS && bypass(node.Config) {
 		return errors.New("TLS certificate verification bypass")
 	}
-	if !p.RequireEncryption {
+	if !p.RequireEncryption && !p.ForceTLS {
 		return nil
 	}
 	c := node.Config
 	kind := node.Protocol()
-	tlsEnabled := c["tls"] == true
-	if tls, ok := c["tls"].(map[string]any); ok {
-		tlsEnabled = tls["enabled"] == true
-	}
+	tlsOn := isTLSEnabled(node)
 	switch kind {
-	case "http":
-		return errors.New("HTTP proxy forbidden")
 	case "trojan", "hysteria", "hysteria2", "hy2", "tuic", "anytls", "naive":
-		if node.Format == codec.SingBoxJSON && !tlsEnabled {
+		if node.Format == codec.SingBoxJSON {
+			if !tlsOn {
+				return errors.New("TLS required")
+			}
+		} else if c["tls"] != nil && c["tls"] != true {
 			return errors.New("TLS required")
 		}
-		if node.Format != codec.SingBoxJSON && isFalsy(c["tls"]) {
+	case "http", "vless", "socks5", "socks":
+		if !tlsOn {
 			return errors.New("TLS required")
-		}
-	case "vless", "socks5", "socks":
-		if !tlsEnabled {
-			return errors.New("unencrypted proxy forbidden")
 		}
 	case "vmess":
-		cipher := strings.ToLower(node.Cipher())
-		if cipher != "" && cipher != "auto" && cipher != "aes-128-gcm" && cipher != "chacha20-poly1305" {
-			return errors.New("VMess authenticated encryption required")
+		if p.ForceTLS && !tlsOn {
+			return errors.New("TLS required")
 		}
-		if hasNonZeroAlterID(c) {
-			return errors.New("VMess authenticated encryption required")
+		if p.RequireEncryption {
+			cipher := strings.ToLower(node.Cipher())
+			if cipher != "" && cipher != "auto" && cipher != "aes-128-gcm" && cipher != "chacha20-poly1305" {
+				return errors.New("VMess authenticated encryption required")
+			}
+			if hasNonZeroAlterID(c) {
+				return errors.New("VMess authenticated encryption required")
+			}
 		}
 	case "ss", "shadowsocks":
-		switch strings.ToLower(node.Cipher()) {
-		case "aes-128-gcm", "aes-192-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305", "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305":
-		default:
-			return errors.New("Shadowsocks authenticated encryption required")
+		if p.RequireEncryption {
+			switch strings.ToLower(node.Cipher()) {
+			case "aes-128-gcm", "aes-192-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305", "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305":
+			default:
+				return errors.New("Shadowsocks authenticated encryption required")
+			}
 		}
 	case "wireguard", "snell", "mieru":
 	default:
-		return errors.New("unsupported secure proxy protocol")
+		if p.RequireEncryption {
+			return errors.New("unsupported secure proxy protocol")
+		}
 	}
 	return nil
+}
+
+// HasExternalTLS reports whether node uses an outer TLS, REALITY, or QUIC-TLS
+// transport wrapper (as opposed to bare encrypted protocols such as plain
+// Shadowsocks or WireGuard). Protocols without a real TLS wrapper (including
+// fake simple-obfs framing) return false.
+func HasExternalTLS(node codec.Node) bool {
+	if node.Config == nil {
+		return false
+	}
+	c := node.Config
+	switch node.Protocol() {
+	case "trojan", "hysteria", "hysteria2", "hy2", "tuic", "anytls", "naive":
+		if node.Format == codec.SingBoxJSON {
+			return isTLSEnabled(node)
+		}
+		return c["tls"] == nil || c["tls"] == true
+	case "vless", "vmess":
+		return isTLSEnabled(node) || node.HasReality()
+	case "http", "socks5", "socks":
+		return isTLSEnabled(node)
+	case "ss", "shadowsocks":
+		plugin, _ := c["plugin"].(string)
+		switch strings.ToLower(strings.TrimSpace(plugin)) {
+		case "shadow-tls", "restls":
+			return true
+		case "v2ray-plugin", "gost-plugin":
+			if opts, ok := c["plugin-opts"].(map[string]any); ok && opts["tls"] == true {
+				return true
+			}
+			if raw, ok := c["plugin_opts"].(string); ok && singBoxPluginOptsHasTLS(raw) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func singBoxPluginOptsHasTLS(raw string) bool {
+	for _, part := range strings.Split(raw, ";") {
+		token := strings.ToLower(strings.TrimSpace(part))
+		if token == "tls" || token == "tls=true" || token == "tls=1" {
+			return true
+		}
+	}
+	return false
+}
+
+// isTLSEnabled checks TLS activation strictly according to node.Format schema.
+func isTLSEnabled(node codec.Node) bool {
+	if node.Config == nil {
+		return false
+	}
+	if node.Format == codec.SingBoxJSON {
+		tls, ok := node.Config["tls"].(map[string]any)
+		return ok && tls["enabled"] == true
+	}
+	return node.Config["tls"] == true
+}
+
+// applyForcedTLS mutates a cloned node config to enable TLS on protocols that
+// support a TLS transport switch. Already-valid Clash native-TLS protocols
+// (trojan/hysteria2/etc. with omitted tls) are left untouched to preserve identities.
+// SingBoxJSON "socks" outbounds have no tls schema field and are not mutated.
+func applyForcedTLS(node *codec.Node) {
+	if node == nil || node.Config == nil {
+		return
+	}
+	c := node.Config
+	kind := node.Protocol()
+	switch kind {
+	case "http", "vless", "vmess":
+		if node.Format == codec.SingBoxJSON {
+			enableSingBoxTLS(c)
+		} else {
+			c["tls"] = true
+		}
+	case "socks5", "socks":
+		if node.Format != codec.SingBoxJSON {
+			c["tls"] = true
+		}
+	case "trojan", "hysteria", "hysteria2", "hy2", "tuic", "anytls", "naive":
+		if node.Format == codec.SingBoxJSON {
+			if !isTLSEnabled(*node) {
+				enableSingBoxTLS(c)
+			}
+		} else if c["tls"] != nil && c["tls"] != true {
+			c["tls"] = true
+		}
+	}
+}
+
+func enableSingBoxTLS(c map[string]any) {
+	if existing, ok := c["tls"].(map[string]any); ok {
+		existing["enabled"] = true
+		return
+	}
+	c["tls"] = map[string]any{"enabled": true}
 }
 
 // CheckGraph validates the dependency DAG and checks every node against p.
@@ -144,6 +269,9 @@ func (p Policy) NormalizeGraph(nodes []codec.Node) ([]codec.Node, map[string]str
 		} else {
 			node.Config = codec.CloneMap(node.Config)
 		}
+		if p.UpgradeTLS {
+			applyForcedTLS(&node)
+		}
 		if p.Check(node) != nil {
 			return codec.Node{}, false, nil
 		}
@@ -184,25 +312,6 @@ func (p Policy) NormalizeGraph(nodes []codec.Node) ([]codec.Node, map[string]str
 
 func isBypassKey(key string) bool {
 	return key == "skip-cert-verify" || key == "skip_cert_verify" || key == "insecure" || key == "allowInsecure"
-}
-
-func isFalsy(v any) bool {
-	switch v := v.(type) {
-	case bool:
-		return !v
-	case int:
-		return v == 0
-	case int64:
-		return v == 0
-	case uint64:
-		return v == 0
-	case float64:
-		return v == 0
-	case string:
-		s := strings.ToLower(strings.TrimSpace(v))
-		return s == "false" || s == "0"
-	}
-	return false
 }
 
 func hasNonZeroAlterID(c map[string]any) bool {
