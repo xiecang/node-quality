@@ -98,6 +98,40 @@ func isIdentityExcludedField(field string) bool {
 	}
 }
 
+// isIdentityDefaultValue reports whether a top-level Clash config field holds
+// an explicit false/disabled default that carries identical runtime semantics
+// when omitted, preventing duplicate node_keys without altering lossless Config export.
+func isIdentityDefaultValue(format Format, config map[string]any, field string, val any) bool {
+	if format != ClashYAML {
+		return false
+	}
+	switch field {
+	case "tls", "skip-cert-verify", "tfo", "mptcp":
+		b, ok := val.(bool)
+		return ok && !b
+	case "udp":
+		b, ok := val.(bool)
+		if !ok || b {
+			return false
+		}
+		switch config["type"] {
+		case "wireguard", "hysteria", "hysteria2", "tuic", "masque":
+			return false
+		default:
+			return true
+		}
+	case "smux":
+		m, ok := val.(map[string]any)
+		if !ok {
+			return false
+		}
+		enabled, ok := m["enabled"].(bool)
+		return ok && !enabled
+	default:
+		return false
+	}
+}
+
 var identityBufPool = sync.Pool{
 	New: func() any {
 		return bytes.NewBuffer(make([]byte, 0, 512))
@@ -130,7 +164,7 @@ func identitySum(config map[string]any, format Format, dependencies []string) ([
 
 	identity := make(map[string]any, len(config))
 	for k, v := range config {
-		if !isIdentityExcludedField(k) {
+		if !isIdentityExcludedField(k) && !isIdentityDefaultValue(format, config, k, v) {
 			identity[k] = v
 		}
 	}
@@ -185,7 +219,7 @@ func writeFastIdentityJSON(buf *bytes.Buffer, config map[string]any, format Form
 		return false
 	}
 	buf.WriteString(`,"Config":{`)
-	if !writeFastJSONMapBody(buf, config, true) {
+	if !writeFastJSONMapBody(buf, format, config, true) {
 		return false
 	}
 	buf.WriteString(`},"Dependencies":`)
@@ -207,11 +241,11 @@ func writeFastIdentityJSON(buf *bytes.Buffer, config map[string]any, format Form
 	return true
 }
 
-func writeFastJSONMapBody(buf *bytes.Buffer, m map[string]any, excludeTopLevel bool) bool {
+func writeFastJSONMapBody(buf *bytes.Buffer, format Format, m map[string]any, excludeTopLevel bool) bool {
 	var stackKeys [32]string
 	keys := stackKeys[:0]
-	for k := range m {
-		if excludeTopLevel && isIdentityExcludedField(k) {
+	for k, v := range m {
+		if excludeTopLevel && (isIdentityExcludedField(k) || isIdentityDefaultValue(format, m, k, v)) {
 			continue
 		}
 		keys = append(keys, k)
@@ -311,7 +345,7 @@ func writeFastJSONValue(buf *bytes.Buffer, v any) bool {
 			return true
 		}
 		buf.WriteByte('{')
-		if !writeFastJSONMapBody(buf, val, false) {
+		if !writeFastJSONMapBody(buf, "", val, false) {
 			return false
 		}
 		buf.WriteByte('}')
