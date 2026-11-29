@@ -29,17 +29,58 @@ const (
 	SingBox Core = "sing-box"
 )
 
+// Cores returns all supported proxy measurement engines in canonical order.
+func Cores() []Core {
+	return []Core{Mihomo, SingBox}
+}
+
+// Valid reports whether c is a supported proxy measurement engine.
+func (c Core) Valid() bool {
+	return c == Mihomo || c == SingBox
+}
+
+// Profile identifies a bounded measurement plan profile.
+type Profile string
+
+const (
+	ProfileGeneral      Profile = "general"
+	ProfileAI           Profile = "ai"
+	ProfileAvailability Profile = "availability"
+	ProfileServices     Profile = "services"
+)
+
+// Profiles returns all canonical measurement profiles in evaluation order.
+func Profiles() []Profile {
+	return []Profile{ProfileGeneral, ProfileAI, ProfileAvailability, ProfileServices}
+}
+
+// Valid reports whether p is a supported measurement profile.
+func (p Profile) Valid() bool {
+	switch p {
+	case ProfileGeneral, ProfileAI, ProfileAvailability, ProfileServices:
+		return true
+	default:
+		return false
+	}
+}
+
+// ParseProfile normalizes and validates a raw profile identifier.
+func ParseProfile(raw string) (Profile, bool) {
+	p := Profile(strings.ToLower(strings.TrimSpace(raw)))
+	return p, p.Valid()
+}
+
 type DialContext func(context.Context, string, string) (net.Conn, error)
 
 type BuildInfo struct {
-	Profiles      []string `json:"profiles"`
-	SchemaVersion int      `json:"schema_version"`
-	Mihomo        string   `json:"mihomo"`
-	SingBox       string   `json:"sing_box"`
-	Go            string   `json:"go"`
-	OS            string   `json:"os"`
-	Arch          string   `json:"arch"`
-	Tags          []string `json:"tags"`
+	Profiles      []Profile `json:"profiles"`
+	SchemaVersion int       `json:"schema_version"`
+	Mihomo        string    `json:"mihomo"`
+	SingBox       string    `json:"sing_box"`
+	Go            string    `json:"go"`
+	OS            string    `json:"os"`
+	Arch          string    `json:"arch"`
+	Tags          []string  `json:"tags"`
 }
 
 type RelayInfo struct {
@@ -50,7 +91,7 @@ type RelayInfo struct {
 
 func Capabilities() BuildInfo {
 	result := BuildInfo{
-		Profiles:      []string{"general", "ai", "availability", "services"},
+		Profiles:      Profiles(),
 		SchemaVersion: codec.SchemaVersion,
 		Mihomo:        MihomoVersion,
 		SingBox:       SingBoxVersion,

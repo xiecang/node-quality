@@ -216,9 +216,9 @@ func TestBuiltinUnlockCheckersAndCallerDrivenCaching(t *testing.T) {
 	if err := ValidatePlan(pValid); err != nil {
 		t.Fatalf("builtin unlock checks failed ValidatePlan: %v", err)
 	}
-	for _, needURL := range []string{"http", "openai-mobile"} {
+	for _, needURL := range []ServiceKind{ServiceHTTP, ServiceOpenAIMobile} {
 		pBad := DefaultPlan()
-		pBad.Profile = "services"
+		pBad.Profile = ProfileServices
 		pBad.ServiceChecks = map[string]ServiceCheck{"bad": {Kind: needURL}}
 		if err := ValidatePlan(pBad); err == nil {
 			t.Fatalf("expected kind %q without URL to fail validation", needURL)

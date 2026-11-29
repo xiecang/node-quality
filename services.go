@@ -19,153 +19,153 @@ const (
 type serviceRunner func(ctx context.Context, client *http.Client, check ServiceCheck, defaultURL string, result *ServiceResult)
 
 type serviceSpec struct {
-	kind       string
+	kind       ServiceKind
 	version    string
 	defaultURL string
 	requireURL bool
 	run        serviceRunner
 }
 
-var serviceRegistry = map[string]serviceSpec{
-	"http": {
-		kind:       "http",
+var serviceRegistry = map[ServiceKind]serviceSpec{
+	ServiceHTTP: {
+		kind:       ServiceHTTP,
 		version:    "v1",
 		requireURL: true,
 		run:        runHTTPServiceCheck,
 	},
-	"imgur": {
-		kind:       "imgur",
+	ServiceImgur: {
+		kind:       ServiceImgur,
 		version:    "v1",
 		defaultURL: "https://i.imgur.com/hI88z6W.jpeg",
 		run:        runImgurServiceCheck,
 	},
-	"openai-mobile": {
-		kind:       "openai-mobile",
+	ServiceOpenAIMobile: {
+		kind:       ServiceOpenAIMobile,
 		version:    "v1",
 		requireURL: true,
 		run:        runOpenAIMobileServiceCheck,
 	},
-	"anthropic": {
-		kind:       "anthropic",
+	ServiceAnthropic: {
+		kind:       ServiceAnthropic,
 		version:    "v1",
 		defaultURL: "https://api.anthropic.com/v1/models",
 		run:        runAnthropicServiceCheck,
 	},
-	"openai-web": {
-		kind:       "openai-web",
+	ServiceOpenAIWeb: {
+		kind:       ServiceOpenAIWeb,
 		version:    "v1",
 		defaultURL: "https://api.openai.com/compliance/cookie_requirements",
 		run:        runOpenAIWebCheck,
 	},
-	"claude": {
-		kind:       "claude",
+	ServiceClaude: {
+		kind:       ServiceClaude,
 		version:    "v1",
 		defaultURL: "https://claude.ai/cdn-cgi/trace",
 		run:        runClaudeCheck,
 	},
-	"gemini": {
-		kind:       "gemini",
+	ServiceGemini: {
+		kind:       ServiceGemini,
 		version:    "v1",
 		defaultURL: "https://gemini.google.com/",
 		run:        runGeminiCheck,
 	},
-	"muse-ai": {
-		kind:       "muse-ai",
+	ServiceMuseAI: {
+		kind:       ServiceMuseAI,
 		version:    "v1",
 		defaultURL: "https://muse.ai",
 		run:        runMuseAICheck,
 	},
-	"youtube-premium": {
-		kind:       "youtube-premium",
+	ServiceYouTubePremium: {
+		kind:       ServiceYouTubePremium,
 		version:    "v1",
 		defaultURL: "https://www.youtube.com/premium?hl=en",
 		run:        runYouTubePremiumCheck,
 	},
-	"netflix": {
-		kind:       "netflix",
+	ServiceNetflix: {
+		kind:       ServiceNetflix,
 		version:    "v1",
 		defaultURL: "https://www.netflix.com",
 		run:        runNetflixCheck,
 	},
-	"disney-plus": {
-		kind:       "disney-plus",
+	ServiceDisneyPlus: {
+		kind:       ServiceDisneyPlus,
 		version:    "v1",
 		defaultURL: "https://disney.api.edge.bamgrid.com",
 		run:        runDisneyPlusCheck,
 	},
-	"prime-video": {
-		kind:       "prime-video",
+	ServicePrimeVideo: {
+		kind:       ServicePrimeVideo,
 		version:    "v1",
 		defaultURL: "https://www.primevideo.com",
 		run:        runPrimeVideoCheck,
 	},
-	"spotify": {
-		kind:       "spotify",
+	ServiceSpotify: {
+		kind:       ServiceSpotify,
 		version:    "v1",
 		defaultURL: "https://www.spotify.com/api/content/v1/country-selector?platform=web&format=json",
 		run:        runSpotifyCheck,
 	},
-	"tiktok": {
-		kind:       "tiktok",
+	ServiceTikTok: {
+		kind:       ServiceTikTok,
 		version:    "v1",
 		defaultURL: "https://www.tiktok.com",
 		run:        runTikTokCheck,
 	},
-	"bahamut": {
-		kind:       "bahamut",
+	ServiceBahamut: {
+		kind:       ServiceBahamut,
 		version:    "v1",
 		defaultURL: "https://ani.gamer.com.tw",
 		run:        runBahamutCheck,
 	},
-	"bilibili-cn": {
-		kind:       "bilibili-cn",
+	ServiceBilibiliCN: {
+		kind:       ServiceBilibiliCN,
 		version:    "v1",
 		defaultURL: "https://api.bilibili.com/pgc/player/web/playurl?avid=82846771&qn=0&type=&otype=json&ep_id=307247&fourk=1&fnver=0&fnval=16&module=bangumi",
 		run:        runBilibiliCNCheck,
 	},
-	"bilibili-hk-tw": {
-		kind:       "bilibili-hk-tw",
+	ServiceBilibiliHKTW: {
+		kind:       ServiceBilibiliHKTW,
 		version:    "v1",
 		defaultURL: "https://api.bilibili.com/pgc/player/web/playurl?avid=18281381&cid=29892777&qn=0&type=&otype=json&ep_id=183799&fourk=1&fnver=0&fnval=16&module=bangumi",
 		run:        runBilibiliHKTWCheck,
 	},
 }
 
-func lookupServiceSpec(kind string) (serviceSpec, bool) {
+func lookupServiceSpec(kind ServiceKind) (serviceSpec, bool) {
 	spec, ok := serviceRegistry[kind]
 	return spec, ok
 }
 
 // ServiceCheckKinds returns the sorted list of all supported ServiceCheck.Kind identifiers.
-func ServiceCheckKinds() []string {
-	kinds := make([]string, 0, len(serviceRegistry))
+func ServiceCheckKinds() []ServiceKind {
+	kinds := make([]ServiceKind, 0, len(serviceRegistry))
 	for kind := range serviceRegistry {
 		kinds = append(kinds, kind)
 	}
-	sort.Strings(kinds)
+	sort.Slice(kinds, func(i, j int) bool { return kinds[i] < kinds[j] })
 	return kinds
 }
 
 // BuiltinUnlockChecks returns the full built-in media and AI unlock check preset map.
 func BuiltinUnlockChecks() map[string]ServiceCheck {
 	return map[string]ServiceCheck{
-		"OpenAI":         {Kind: "openai-web"},
-		"OpenAI-Android": {Kind: "openai-mobile", URL: "https://android.chat.openai.com"},
-		"OpenAI-iOS":     {Kind: "openai-mobile", URL: "https://ios.chat.openai.com/"},
-		"Anthropic":      {Kind: "anthropic"},
-		"Claude":         {Kind: "claude"},
-		"Gemini":         {Kind: "gemini"},
-		"MuseAI":         {Kind: "muse-ai"},
-		"YouTube":        {Kind: "youtube-premium"},
-		"Netflix":        {Kind: "netflix"},
-		"Disney+":        {Kind: "disney-plus"},
-		"PrimeVideo":     {Kind: "prime-video"},
-		"Spotify":        {Kind: "spotify"},
-		"TikTok":         {Kind: "tiktok"},
-		"Bahamut":        {Kind: "bahamut"},
-		"Bilibili-CN":    {Kind: "bilibili-cn"},
-		"Bilibili-HKTW":  {Kind: "bilibili-hk-tw"},
-		"Imgur":          {Kind: "imgur"},
+		"OpenAI":         {Kind: ServiceOpenAIWeb},
+		"OpenAI-Android": {Kind: ServiceOpenAIMobile, URL: "https://android.chat.openai.com"},
+		"OpenAI-iOS":     {Kind: ServiceOpenAIMobile, URL: "https://ios.chat.openai.com/"},
+		"Anthropic":      {Kind: ServiceAnthropic},
+		"Claude":         {Kind: ServiceClaude},
+		"Gemini":         {Kind: ServiceGemini},
+		"MuseAI":         {Kind: ServiceMuseAI},
+		"YouTube":        {Kind: ServiceYouTubePremium},
+		"Netflix":        {Kind: ServiceNetflix},
+		"Disney+":        {Kind: ServiceDisneyPlus},
+		"PrimeVideo":     {Kind: ServicePrimeVideo},
+		"Spotify":        {Kind: ServiceSpotify},
+		"TikTok":         {Kind: ServiceTikTok},
+		"Bahamut":        {Kind: ServiceBahamut},
+		"Bilibili-CN":    {Kind: ServiceBilibiliCN},
+		"Bilibili-HKTW":  {Kind: ServiceBilibiliHKTW},
+		"Imgur":          {Kind: ServiceImgur},
 	}
 }
 

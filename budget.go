@@ -367,14 +367,14 @@ func measureDownload(ctx context.Context, client *http.Client, plan Plan, budget
 	}
 	failures := append(criticalFailures, transientFailures...)
 	metrics.DownloadDuration = time.Since(started)
-	metrics.DownloadEndReason = "error"
+	metrics.DownloadEndReason = DownloadEndError
 	if len(failures) == 0 && ctx.Err() == nil {
 		if metrics.DownloadBytes >= plan.DownloadBytes {
-			metrics.DownloadEndReason = "budget"
+			metrics.DownloadEndReason = DownloadEndBudget
 		} else if sampleCtx.Err() == context.DeadlineExceeded {
-			metrics.DownloadEndReason = "window"
+			metrics.DownloadEndReason = DownloadEndWindow
 		} else if plan.DownloadConcurrency >= 2 && metrics.DownloadBytes >= plan.DownloadBytes/2 {
-			metrics.DownloadEndReason = "partial_budget"
+			metrics.DownloadEndReason = DownloadEndPartialBudget
 		}
 	}
 	metrics.DownloadHeadersMedian = median(headers)

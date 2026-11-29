@@ -154,7 +154,7 @@ func Evaluate(ctx context.Context, nodes []codec.Node, plan Plan, budget *Budget
 	if len(targets) == 0 {
 		return []Report{}, nil
 	}
-	if plan.Profile == "ai" && len(targets) > plan.AI.CandidateLimit {
+	if plan.Profile == ProfileAI && len(targets) > plan.AI.CandidateLimit {
 		return nil, errors.New("AI candidate limit exceeded")
 	}
 	closure, err := codec.DependencyClosure(targets, nodes)
@@ -168,7 +168,7 @@ func Evaluate(ctx context.Context, nodes []codec.Node, plan Plan, budget *Budget
 	defer batch.Close()
 
 	control := true
-	if plan.Profile != "services" {
+	if plan.Profile != ProfileServices {
 		control = probeControl(ctx, plan)
 	}
 	var rechecker batchControl
@@ -177,7 +177,7 @@ func Evaluate(ctx context.Context, nodes []codec.Node, plan Plan, budget *Budget
 	}
 
 	concurrency := plan.LivenessConcurrency
-	if plan.Profile == "ai" {
+	if plan.Profile == ProfileAI {
 		concurrency = plan.AI.Concurrency
 	}
 	concurrency = min(concurrency, len(targets))
@@ -267,7 +267,7 @@ func evaluateNodeWithControl(ctx context.Context, node codec.Node, dial engine.D
 	report = newReport(node, plan)
 	defer func() {
 		report.CompletedAt = time.Now()
-		if plan.Profile == "availability" || plan.Profile == "services" {
+		if plan.Profile == ProfileAvailability || plan.Profile == ProfileServices {
 			report.GeneralStatus = Unknown
 			return
 		}
@@ -283,7 +283,7 @@ func evaluateNodeWithControl(ctx context.Context, node codec.Node, dial engine.D
 	client, transport := probeClient(dial, plan, false)
 	defer transport.CloseIdleConnections()
 
-	if plan.Profile == "services" {
+	if plan.Profile == ProfileServices {
 		report.Status = Pass
 		now := time.Now()
 		serviceEvidence := plan.ServiceEvidence[node.Key]
@@ -345,7 +345,7 @@ func evaluateNodeWithControl(ctx context.Context, node codec.Node, dial engine.D
 	var healthError error
 	healthHTTPStatus := 0
 	attempts := 5
-	if plan.Profile == "availability" {
+	if plan.Profile == ProfileAvailability {
 		attempts = 1
 	}
 	for i := 0; i < attempts; i++ {
@@ -417,7 +417,7 @@ func evaluateNodeWithControl(ctx context.Context, node codec.Node, dial engine.D
 		}
 		return
 	}
-	if plan.Profile == "availability" {
+	if plan.Profile == ProfileAvailability {
 		report.Status = Pass
 		report.FreshUntil = time.Now().Add(24 * time.Hour)
 		return
@@ -511,7 +511,7 @@ func evaluateNodeWithControl(ctx context.Context, node codec.Node, dial engine.D
 	} else {
 		report.IP = queryIP(ctx, client, plan)
 	}
-	if plan.Profile == "ai" {
+	if plan.Profile == ProfileAI {
 		transport.CloseIdleConnections()
 		report.Streams = measureStreams(ctx, dial, plan)
 		report.FreshUntil = time.Now().Add(plan.AI.Validity)
@@ -571,7 +571,7 @@ func reusableGeneral(node codec.Node, plan Plan) (Report, bool) {
 		return Report{}, false
 	}
 	remaining := plan.AI.Duration + 20*time.Second + time.Duration(len(effectiveIPChecks(plan))+1)*plan.ProbeTimeout
-	if plan.Profile != "ai" || r.Profile != "general" || r.NodeKey != node.Key || r.Core != plan.Core || r.WorkerID != plan.WorkerID || r.Environment != plan.Environment || r.Status != Pass || r.InfrastructureFailure || r.GeneralMeasuredAt.IsZero() || !time.Now().Add(remaining).Before(r.FreshUntil) || !time.Now().Before(r.GeneralMeasuredAt.Add(24*time.Hour)) {
+	if plan.Profile != ProfileAI || r.Profile != ProfileGeneral || r.NodeKey != node.Key || r.Core != plan.Core || r.WorkerID != plan.WorkerID || r.Environment != plan.Environment || r.Status != Pass || r.InfrastructureFailure || r.GeneralMeasuredAt.IsZero() || !time.Now().Add(remaining).Before(r.FreshUntil) || !time.Now().Before(r.GeneralMeasuredAt.Add(24*time.Hour)) {
 		return Report{}, false
 	}
 	version := engine.MihomoVersion
@@ -582,7 +582,7 @@ func reusableGeneral(node codec.Node, plan Plan) (Report, bool) {
 		return Report{}, false
 	}
 	general := plan
-	general.Profile = "general"
+	general.Profile = ProfileGeneral
 	if r.EvaluationRevision != PlanRevision(general) || r.Metrics.DownloadBytes <= 0 || r.Metrics.DownloadDuration <= 0 {
 		return Report{}, false
 	}

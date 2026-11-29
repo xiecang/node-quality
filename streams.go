@@ -26,12 +26,12 @@ type streamFrame struct {
 	IdleMilliseconds int64  `json:"idle_ms,omitempty"`
 }
 
-func streamURL(plan Plan, path, protocol string) string {
-	return probeEndpoint(plan.ProbeURL, path) + "?duration_ms=" + strconv.FormatInt(plan.AI.Duration.Milliseconds(), 10) + "&protocol=" + url.QueryEscape(protocol)
+func streamURL(plan Plan, path string, protocol StreamProtocol) string {
+	return probeEndpoint(plan.ProbeURL, path) + "?duration_ms=" + strconv.FormatInt(plan.AI.Duration.Milliseconds(), 10) + "&protocol=" + url.QueryEscape(string(protocol))
 }
 
 func measureStreams(ctx context.Context, dial engine.DialContext, plan Plan) []StreamResult {
-	protocols := []string{"h1", "h2", "websocket"}
+	protocols := StreamProtocols()
 	results := make([]StreamResult, len(protocols))
 	var wg sync.WaitGroup
 	for i, protocol := range protocols {
@@ -45,10 +45,10 @@ func measureStreams(ctx context.Context, dial engine.DialContext, plan Plan) []S
 	return results
 }
 
-func measureStream(parent context.Context, dial engine.DialContext, plan Plan, protocol string) (result StreamResult) {
+func measureStream(parent context.Context, dial engine.DialContext, plan Plan, protocol StreamProtocol) (result StreamResult) {
 	started := time.Now()
 	result = StreamResult{Protocol: protocol, Status: Unknown, MeasuredAt: started}
-	stage := "connect"
+	stage := StreamStageConnect
 	defer func() {
 		result.Duration = time.Since(started)
 		if result.Status != Pass {
@@ -57,11 +57,11 @@ func measureStream(parent context.Context, dial engine.DialContext, plan Plan, p
 	}()
 	ctx, cancel := context.WithTimeout(parent, plan.AI.Duration+20*time.Second)
 	defer cancel()
-	client, transport := probeClient(dial, plan, protocol == "h2")
+	client, transport := probeClient(dial, plan, protocol == StreamProtocolH2)
 	defer transport.CloseIdleConnections()
 	var next func(context.Context) (streamFrame, error)
 	var closeStream func()
-	if protocol == "websocket" {
+	if protocol == StreamProtocolWebSocket {
 		address := streamURL(plan, "ws", protocol)
 		address = strings.Replace(address, "https://", "wss://", 1)
 		address = strings.Replace(address, "http://", "ws://", 1)
@@ -128,7 +128,7 @@ func measureStream(parent context.Context, dial engine.DialContext, plan Plan, p
 			setStreamFailure(&result, errInvalidProbeSignature, parent, "invalid_probe_signature", false)
 			return
 		}
-		if protocol == "h2" && response.ProtoMajor != 2 {
+		if protocol == StreamProtocolH2 && response.ProtoMajor != 2 {
 			closeStream()
 			setStreamFailure(&result, nil, parent, "h2_not_negotiated", false)
 			return
@@ -160,7 +160,7 @@ func measureStream(parent context.Context, dial engine.DialContext, plan Plan, p
 	rawClose := closeStream
 	closeStream = func() { closeOnce.Do(rawClose) }
 	defer closeStream()
-	isWS := protocol == "websocket"
+	isWS := protocol == StreamProtocolWebSocket
 	var (
 		watchMu      sync.Mutex
 		watchArmed   bool
@@ -181,14 +181,14 @@ func measureStream(parent context.Context, dial engine.DialContext, plan Plan, p
 	last := time.Now()
 	idleUntil := time.Time{}
 	for {
-		stage = "active"
+		stage = StreamStageActive
 		if !idleUntil.IsZero() {
-			stage = "idle"
+			stage = StreamStageIdle
 			if !time.Now().Before(idleUntil) {
-				stage = "resume"
+				stage = StreamStageResume
 			}
 		} else if result.ResumeObserved {
-			stage = "resumed"
+			stage = StreamStageResumed
 		}
 		deadline := time.Now().Add(10 * time.Second)
 		if idleUntil.After(time.Now()) {
@@ -244,8 +244,8 @@ func measureStream(parent context.Context, dial engine.DialContext, plan Plan, p
 			}
 		}
 		if err != nil {
-			if stage == "idle" && !time.Now().Before(idleUntil) {
-				stage = "resume"
+			if stage == StreamStageIdle && !time.Now().Before(idleUntil) {
+				stage = StreamStageResume
 			}
 			baseline := last
 			if !idleUntil.IsZero() {
@@ -297,7 +297,7 @@ func measureStream(parent context.Context, dial engine.DialContext, plan Plan, p
 			result.Frames++
 			last = now
 		case "done":
-			stage = "completion"
+			stage = StreamStageCompletion
 			if frame.Sequence != result.Frames || result.Frames == 0 || !result.IdleMarkerSeen || !result.ResumeObserved || !idleUntil.IsZero() || time.Since(started) < MinimumStreamDuration(plan.AI.Duration) {
 				setStreamFailure(&result, nil, parent, "invalid_end_marker", true)
 				return
@@ -331,24 +331,24 @@ func setStreamFailure(result *StreamResult, err error, parent context.Context, c
 	}
 }
 
-func streamFailureReason(err error) string {
+func streamFailureReason(err error) StreamFailureReason {
 	var network net.Error
 	var syntax *json.SyntaxError
 	var value *json.UnmarshalTypeError
 	switch {
 	case errors.Is(err, context.Canceled):
-		return "cancelled"
+		return StreamFailureCancelled
 	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &network) && network.Timeout():
-		return "timeout"
+		return StreamFailureTimeout
 	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
-		return "eof"
+		return StreamFailureEOF
 	case errors.Is(err, syscall.ECONNRESET):
-		return "connection_reset"
+		return StreamFailureConnectionReset
 	case errors.As(err, &syntax), errors.As(err, &value):
-		return "invalid_frame"
+		return StreamFailureInvalidFrame
 	case websocket.CloseStatus(err) != -1:
-		return "websocket_close"
+		return StreamFailureWebSocketClose
 	default:
-		return "read_error"
+		return StreamFailureReadError
 	}
 }

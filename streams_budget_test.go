@@ -59,7 +59,7 @@ func TestStreamsCompletenessAndDiagnostics(t *testing.T) {
 	}
 
 	// Stream connect timeout & stage diagnostics.
-	for _, protocol := range []string{"h1", "h2", "websocket"} {
+	for _, protocol := range StreamProtocols() {
 		p := DefaultPlan()
 		p.ProbeURL = "https://probe.invalid"
 		p.ProbeTimeout = 30 * time.Millisecond
@@ -67,21 +67,21 @@ func TestStreamsCompletenessAndDiagnostics(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 		res := measureStream(ctx, func(ctx context.Context, _, _ string) (net.Conn, error) { <-ctx.Done(); return nil, ctx.Err() }, p, protocol)
 		cancel()
-		if res.Duration > 150*time.Millisecond || res.Status != Unknown || res.FailureStage != "connect" || res.FailureReason != "timeout" {
+		if res.Duration > 150*time.Millisecond || res.Status != Unknown || res.FailureStage != StreamStageConnect || res.FailureReason != StreamFailureTimeout {
 			t.Fatalf("%s connect timeout attribution failed: %+v", protocol, res)
 		}
 	}
 
 	for _, tc := range []struct {
 		err  error
-		want string
+		want StreamFailureReason
 	}{
-		{context.DeadlineExceeded, "timeout"},
-		{context.Canceled, "cancelled"},
-		{io.ErrUnexpectedEOF, "eof"},
-		{syscall.ECONNRESET, "connection_reset"},
-		{&json.SyntaxError{}, "invalid_frame"},
-		{errors.New("password=fixture-secret"), "read_error"},
+		{context.DeadlineExceeded, StreamFailureTimeout},
+		{context.Canceled, StreamFailureCancelled},
+		{io.ErrUnexpectedEOF, StreamFailureEOF},
+		{syscall.ECONNRESET, StreamFailureConnectionReset},
+		{&json.SyntaxError{}, StreamFailureInvalidFrame},
+		{errors.New("password=fixture-secret"), StreamFailureReadError},
 	} {
 		if got := streamFailureReason(tc.err); got != tc.want {
 			t.Fatalf("reason=%s want=%s", got, tc.want)
@@ -221,5 +221,98 @@ func TestBudgetRateLimitingConcurrencyAndPartialReads(t *testing.T) {
 	wg.Wait()
 	if time.Since(rateStart) < 600*time.Millisecond || rateBudget.Stats().DownloadedBytes != 64<<20 {
 		t.Fatalf("shared rate elapsed=%s stats=%+v", time.Since(rateStart), rateBudget.Stats())
+	}
+}
+
+func TestCanonicalEnumsAndWireCompatibility(t *testing.T) {
+	if got := Profiles(); len(got) != 4 {
+		t.Fatalf("Profiles() = %v, want 4", got)
+	}
+	for _, p := range Profiles() {
+		if !p.Valid() {
+			t.Fatalf("profile %q should be valid", p)
+		}
+		parsed, ok := ParseProfile("  " + string(p) + " ")
+		if !ok || parsed != p {
+			t.Fatalf("ParseProfile(%q) = (%q, %v)", p, parsed, ok)
+		}
+	}
+	if Profile("custom").Valid() {
+		t.Fatal("unknown profile reported valid")
+	}
+
+	if got := ServiceCheckKinds(); len(got) != 17 {
+		t.Fatalf("ServiceCheckKinds() len=%d, want 17", len(got))
+	}
+	for _, k := range ServiceCheckKinds() {
+		if !k.Valid() {
+			t.Fatalf("service kind %q should be valid", k)
+		}
+		if parsed, ok := ParseServiceKind(string(k)); !ok || parsed != k {
+			t.Fatalf("ParseServiceKind(%q) = (%q, %v)", k, parsed, ok)
+		}
+	}
+	if ServiceKind("unknown-service").Valid() {
+		t.Fatal("unknown service kind reported valid")
+	}
+
+	for _, s := range Statuses() {
+		if !s.Valid() {
+			t.Fatalf("status %q should be valid", s)
+		}
+	}
+	if Status("bogus").Valid() {
+		t.Fatal("bogus status reported valid")
+	}
+
+	for _, proto := range StreamProtocols() {
+		if !proto.Valid() {
+			t.Fatalf("stream protocol %q should be valid", proto)
+		}
+	}
+	for _, stage := range StreamFailureStages() {
+		if !stage.Valid() {
+			t.Fatalf("stream stage %q should be valid", stage)
+		}
+	}
+	for _, reason := range StreamFailureReasons() {
+		if !reason.Valid() {
+			t.Fatalf("stream reason %q should be valid", reason)
+		}
+	}
+	for _, reason := range DownloadEndReasons() {
+		if !reason.Valid() {
+			t.Fatalf("download end reason %q should be valid", reason)
+		}
+	}
+	if StreamProtocol("ws").Valid() || StreamFailureStage("bogus").Valid() || StreamFailureReason("bogus").Valid() || DownloadEndReason("bogus").Valid() {
+		t.Fatal("invalid stream/download enum reported valid")
+	}
+
+	// Verify JSON wire format remains identical to historical plain string fields.
+	sample := Report{
+		Core:    "mihomo",
+		Profile: ProfileAI,
+		Status:  Pass,
+		Metrics: Metrics{DownloadEndReason: DownloadEndBudget},
+		Streams: []StreamResult{{
+			Protocol:      StreamProtocolWebSocket,
+			Status:        Unknown,
+			FailureStage:  StreamStageResume,
+			FailureReason: StreamFailureTimeout,
+		}},
+	}
+	raw, err := json.Marshal(sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Report
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Profile != ProfileAI || decoded.Metrics.DownloadEndReason != DownloadEndBudget ||
+		len(decoded.Streams) != 1 || decoded.Streams[0].Protocol != StreamProtocolWebSocket ||
+		decoded.Streams[0].FailureStage != StreamStageResume || decoded.Streams[0].FailureReason != StreamFailureTimeout {
+		t.Fatalf("enum JSON round-trip mismatch: %+v", decoded)
 	}
 }

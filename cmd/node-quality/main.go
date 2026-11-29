@@ -103,11 +103,11 @@ func parseSecurityPolicy(mode string) (security.Policy, bool, error) {
 	}
 }
 
-func parseServiceChecksFlag(raw string, profile string) (map[string]nq.ServiceCheck, error) {
+func parseServiceChecksFlag(raw string, profile nq.Profile) (map[string]nq.ServiceCheck, error) {
 	raw = strings.TrimSpace(raw)
 	builtins := nq.BuiltinUnlockChecks()
 	if raw == "" {
-		if profile == "services" {
+		if profile == nq.ProfileServices {
 			return builtins, nil
 		}
 		return nil, nil
@@ -119,7 +119,7 @@ func parseServiceChecksFlag(raw string, profile string) (map[string]nq.ServiceCh
 	byKind := make(map[string][]string, len(builtins))
 	for name, check := range builtins {
 		byLowerName[strings.ToLower(name)] = name
-		byKind[strings.ToLower(check.Kind)] = append(byKind[strings.ToLower(check.Kind)], name)
+		byKind[strings.ToLower(string(check.Kind))] = append(byKind[strings.ToLower(string(check.Kind))], name)
 	}
 	for k := range byKind {
 		sort.Strings(byKind[k])
@@ -423,7 +423,7 @@ func runEvaluate(args []string) error {
 	if err != nil {
 		return err
 	}
-	serviceChecks, err := parseServiceChecksFlag(*servicesFlag, *profile)
+	serviceChecks, err := parseServiceChecksFlag(*servicesFlag, nq.Profile(*profile))
 	if err != nil {
 		return err
 	}
@@ -431,7 +431,7 @@ func runEvaluate(args []string) error {
 	plan := nq.DefaultPlan()
 	plan.Core = engine.Core(*core)
 	plan.ProbeURL = *probeURL
-	plan.Profile = *profile
+	plan.Profile = nq.Profile(*profile)
 	plan.AI.Concurrency = *concurrency
 	plan.ProbeToken = os.Getenv("NODE_QUALITY_TOKEN")
 	plan.Filter = *filterExpr
@@ -457,7 +457,7 @@ func runEvaluate(args []string) error {
 		return secPolicy.Normalize(nodes)
 	}
 
-	if requested != "ai" {
+	if requested != nq.ProfileAI {
 		evalCtx, cancelEval := context.WithCancel(ctx)
 		defer cancelEval()
 
@@ -540,7 +540,7 @@ func runEvaluate(args []string) error {
 			return nil
 		}
 		stagePlan := plan
-		stagePlan.Profile = "general"
+		stagePlan.Profile = nq.ProfileGeneral
 		reports, err := nq.Evaluate(ctx, filtered, stagePlan, budget)
 		if err != nil {
 			return err

@@ -23,8 +23,8 @@ const (
 )
 
 type ServiceCheck struct {
-	Kind string `json:"kind" yaml:"kind"`
-	URL  string `json:"url,omitempty" yaml:"url,omitempty"`
+	Kind ServiceKind `json:"kind" yaml:"kind"`
+	URL  string      `json:"url,omitempty" yaml:"url,omitempty"`
 }
 
 // IPCheck configures one egress IP intelligence provider.
@@ -67,7 +67,7 @@ type Plan struct {
 	SaveIP              func(context.Context, IPResult) error                     `json:"-" yaml:"-"`
 	TargetKeys          []string                                                  `json:"target_keys,omitempty" yaml:"-"`
 	Core                engine.Core                                               `json:"core" yaml:"core"`
-	Profile             string                                                    `json:"profile" yaml:"profile"`
+	Profile             Profile                                                   `json:"profile" yaml:"profile"`
 	ProbeURL            string                                                    `json:"probe_url" yaml:"probe_url"`
 	ProbeToken          string                                                    `json:"-" yaml:"probe_token"`
 	DownloadBytes       int64                                                     `json:"download_bytes" yaml:"download_bytes"`
@@ -87,14 +87,14 @@ type Plan struct {
 func DefaultPlan() Plan {
 	return Plan{
 		ServiceChecks: map[string]ServiceCheck{
-			"OpenAI-Android": {Kind: "openai-mobile", URL: "https://android.chat.openai.com"},
-			"OpenAI-iOS":     {Kind: "openai-mobile", URL: "https://ios.chat.openai.com/"},
-			"Imgur":          {Kind: "imgur", URL: "https://i.imgur.com/hI88z6W.jpeg"},
-			"Anthropic":      {Kind: "anthropic", URL: "https://api.anthropic.com/v1/models"},
+			"OpenAI-Android": {Kind: ServiceOpenAIMobile, URL: "https://android.chat.openai.com"},
+			"OpenAI-iOS":     {Kind: ServiceOpenAIMobile, URL: "https://ios.chat.openai.com/"},
+			"Imgur":          {Kind: ServiceImgur, URL: "https://i.imgur.com/hI88z6W.jpeg"},
+			"Anthropic":      {Kind: ServiceAnthropic, URL: "https://api.anthropic.com/v1/models"},
 		},
 		ExitIPURL:           "https://api.ipify.org?format=json",
 		Core:                engine.Mihomo,
-		Profile:             "general",
+		Profile:             ProfileGeneral,
 		DownloadBytes:       50 << 20,
 		DownloadConcurrency: 5,
 		SampleWindow:        15 * time.Second,
@@ -127,10 +127,10 @@ func PreparePlan(plan Plan) (Plan, error) {
 }
 
 func ValidatePlan(plan Plan) error {
-	if plan.Core != engine.Mihomo && plan.Core != engine.SingBox {
+	if !plan.Core.Valid() {
 		return errors.New("unsupported core")
 	}
-	if plan.Profile != "general" && plan.Profile != "ai" && plan.Profile != "availability" && plan.Profile != "services" {
+	if !plan.Profile.Valid() {
 		return errors.New("profile must be general, ai, availability, or services")
 	}
 	if plan.ProbeTimeout <= 0 || plan.ProbeTimeout > time.Minute || plan.LivenessConcurrency < 1 || plan.LivenessConcurrency > 128 {
@@ -142,14 +142,14 @@ func ValidatePlan(plan Plan) error {
 	if plan.ServiceCacheTTL < 0 || plan.ServiceCacheTTL > 7*24*time.Hour {
 		return errors.New("invalid service cache TTL")
 	}
-	if plan.Profile == "services" {
+	if plan.Profile == ProfileServices {
 		return nil
 	}
 	address, err := url.Parse(plan.ProbeURL)
 	if err != nil || address.Host == "" || (address.Scheme != "https" && address.Scheme != "http") {
 		return errors.New("valid probe_url required")
 	}
-	if plan.Profile == "availability" {
+	if plan.Profile == ProfileAvailability {
 		return nil
 	}
 	if err := validateIPChecks(plan); err != nil {
@@ -158,7 +158,7 @@ func ValidatePlan(plan Plan) error {
 	if plan.DownloadBytes <= 0 || plan.DownloadBytes > 256<<20 || plan.DownloadConcurrency < 1 || plan.DownloadConcurrency > 32 || plan.SampleWindow <= 0 || plan.SampleWindow > time.Minute {
 		return errors.New("invalid download limits")
 	}
-	if plan.Profile == "ai" && (plan.AI.Concurrency < 1 || plan.AI.Concurrency > 32 || plan.AI.Duration <= 0 || plan.AI.Duration > 10*time.Minute || plan.AI.Validity <= 0 || plan.AI.Validity > 6*time.Hour || plan.AI.CandidateLimit < 1 || plan.AI.CandidateLimit > 200 || plan.AI.RetestInterval <= 0) {
+	if plan.Profile == ProfileAI && (plan.AI.Concurrency < 1 || plan.AI.Concurrency > 32 || plan.AI.Duration <= 0 || plan.AI.Duration > 10*time.Minute || plan.AI.Validity <= 0 || plan.AI.Validity > 6*time.Hour || plan.AI.CandidateLimit < 1 || plan.AI.CandidateLimit > 200 || plan.AI.RetestInterval <= 0) {
 		return errors.New("invalid AI limits")
 	}
 	return nil
@@ -311,7 +311,7 @@ func validateServiceChecks(plan Plan) error {
 }
 
 func PlanRevision(p Plan) string {
-	if p.Profile == "availability" {
+	if p.Profile == ProfileAvailability {
 		content, _ := json.Marshal(struct {
 			Core    engine.Core
 			Probe   string
@@ -321,7 +321,7 @@ func PlanRevision(p Plan) string {
 		sum := sha256.Sum256(content)
 		return hex.EncodeToString(sum[:])
 	}
-	if p.Profile == "services" {
+	if p.Profile == ProfileServices {
 		content, _ := json.Marshal(struct {
 			Core    engine.Core
 			Checks  map[string]ServiceCheck
@@ -333,7 +333,7 @@ func PlanRevision(p Plan) string {
 	input := struct {
 		MetricVersion                              int
 		Core                                       engine.Core
-		Profile                                    string
+		Profile                                    Profile
 		ProbeURL                                   string
 		DownloadBytes                              int64
 		DownloadConcurrency                        int
@@ -349,7 +349,7 @@ func PlanRevision(p Plan) string {
 		p.ProbeTimeout,
 		0,
 	}
-	if p.Profile == "ai" {
+	if p.Profile == ProfileAI {
 		input.StreamDuration = p.AI.Duration
 	}
 	content, _ := json.Marshal(input)
@@ -369,7 +369,7 @@ func ServiceCheckRevision(check ServiceCheck) string {
 			effectiveURL = spec.defaultURL
 		}
 	}
-	sum := sha256.Sum256([]byte("service-check-" + version + "\x00" + check.Kind + "\x00" + effectiveURL))
+	sum := sha256.Sum256([]byte("service-check-" + version + "\x00" + string(check.Kind) + "\x00" + effectiveURL))
 	return hex.EncodeToString(sum[:])
 }
 
