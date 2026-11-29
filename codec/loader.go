@@ -883,7 +883,10 @@ func (s *sourceSpool) decodeYAMLChunked(content []byte) (map[string]string, bool
 		return nil, false, nil
 	}
 	if flowDepth != 0 || inSingle || inDouble {
-		return nil, true, errors.New("invalid YAML source")
+		// Unbalanced line-scanner state may come from valid YAML constructs such as
+		// block scalars or plain scalars containing quotes/brackets; fall back to the
+		// full yaml.v3 document decoder instead of rejecting valid sources.
+		return nil, false, nil
 	}
 
 	seenKeys := make(map[string]bool, len(sections))
@@ -1070,6 +1073,16 @@ func parseTopLevelYAMLKey(line []byte) (string, []byte, bool) {
 }
 
 func updateYAMLFlowState(line []byte, flowDepth *int, inSingle, inDouble *bool) {
+	// In YAML block context (*flowDepth == 0), quotes and flow brackets only open
+	// a quoted scalar or flow collection at a value-start position (start of line,
+	// after "- ", or after ": "). Inside an unquoted plain scalar (e.g.
+	// "password: pH[]S[Bh:_:D6T4k" or "name: Bob's [US]"), they are literal bytes.
+	// Inside flow collections (*flowDepth > 0), quotes similarly only open a quoted
+	// scalar at a token boundary (after '{', '[', ',', or ':'), so mid-word
+	// apostrophes in flow plain scalars (e.g. "{name: Bob's Node}") stay literal.
+	valueStart := *flowDepth == 0 && !*inSingle && !*inDouble
+	flowValueStart := *flowDepth > 0 && !*inSingle && !*inDouble
+	seenColon := false
 	for i := 0; i < len(line); i++ {
 		c := line[i]
 		if *inSingle {
@@ -1092,25 +1105,80 @@ func updateYAMLFlowState(line []byte, flowDepth *int, inSingle, inDouble *bool) 
 			}
 			continue
 		}
+		if *flowDepth > 0 {
+			switch c {
+			case ' ', '\t':
+				continue
+			case '#':
+				if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
+					return
+				}
+				flowValueStart = false
+			case '\'':
+				if flowValueStart {
+					*inSingle = true
+					flowValueStart = false
+				}
+			case '"':
+				if flowValueStart {
+					*inDouble = true
+					flowValueStart = false
+				}
+			case '{', '[':
+				*flowDepth++
+				flowValueStart = true
+			case ',', ':':
+				flowValueStart = true
+			case '}', ']':
+				*flowDepth--
+				flowValueStart = false
+			default:
+				flowValueStart = false
+			}
+			continue
+		}
 		switch c {
+		case ' ', '\t':
+			continue
 		case '#':
 			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
 				return
 			}
+		case '-':
+			if valueStart && !seenColon && (i+1 == len(line) || line[i+1] == ' ' || line[i+1] == '\t') {
+				continue
+			}
+		case ':':
+			if !seenColon && (i+1 == len(line) || line[i+1] == ' ' || line[i+1] == '\t') {
+				seenColon = true
+				valueStart = true
+				continue
+			}
 		case '\'':
-			*inSingle = true
+			if valueStart {
+				*inSingle = true
+				valueStart = false
+				continue
+			}
 		case '"':
-			*inDouble = true
+			if valueStart {
+				*inDouble = true
+				valueStart = false
+				continue
+			}
 		case '{', '[':
-			*flowDepth++
-		case '}', ']':
-			if *flowDepth > 0 {
-				*flowDepth--
-			} else {
-				*flowDepth = -1
-				return
+			if valueStart {
+				*flowDepth++
+				valueStart = false
+				flowValueStart = true
+				continue
 			}
 		}
+		if valueStart && seenColon {
+			// Unquoted plain block value started; remaining bytes on this line are plain text.
+			return
+		}
+		valueStart = false
 	}
 }
 

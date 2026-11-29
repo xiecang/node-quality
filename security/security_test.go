@@ -74,7 +74,7 @@ func TestNormalizeVerifiesCertificatesAndForcesTLSAndRekeysWholePath(t *testing.
 
 func TestConfigurablePolicyAllowsPlaintextWhenOptedOut(t *testing.T) {
 	decoded, err := codec.Decode([]byte(`proxies:
- - {name: plain-http, type: http, server: test.invalid, port: 80}
+ - {name: plain-http, type: http, server: test.invalid, port: 443}
  - {name: plain-socks, type: socks5, server: test.invalid, port: 1080}
  - {name: plain-vless, type: vless, server: test.invalid, port: 443, uuid: 00000000-0000-0000-0000-000000000001}
  - {name: plain-vmess, type: vmess, server: test.invalid, port: 443, uuid: 00000000-0000-0000-0000-000000000001, cipher: auto, alterId: 0}
@@ -243,6 +243,41 @@ func TestSecureEncryptionBoundary(t *testing.T) {
 	fixed, err := Normalize([]codec.Node{node})
 	if err != nil || len(fixed) != 1 || fixed[0].Key == node.Key || fixed[0].Config["tls"].(map[string]any)["insecure"] != false || node.Config["tls"].(map[string]any)["insecure"] != true {
 		t.Fatal("native TLS normalization", err)
+	}
+
+	// UpgradePolicy skips speculative TLS upgrades on well-known plaintext-only HTTP ports
+	// (e.g. 80, 8080, 2086, 2095), while retaining explicit tls=true inputs and upgrading non-HTTP ports.
+	for _, port := range []int{80, 8080, 8880, 2052, 2082, 2086, 2095} {
+		plainHTTPPort, err := codec.NewNode(map[string]any{
+			"name": "vmess-plain-http-port", "type": "vmess", "server": "example.invalid", "port": port,
+			"uuid": "00000000-0000-0000-0000-000000000001", "cipher": "auto",
+		}, codec.ClashYAML)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := UpgradePolicy().Normalize([]codec.Node{plainHTTPPort}); err != nil || len(got) != 0 {
+			t.Fatalf("expected non-TLS vmess on plaintext HTTP port %d to be dropped by UpgradePolicy, got=%+v err=%v", port, got, err)
+		}
+	}
+	explicitTLS80, err := codec.NewNode(map[string]any{
+		"name": "vmess-explicit-tls-80", "type": "vmess", "server": "example.invalid", "port": 80,
+		"uuid": "00000000-0000-0000-0000-000000000001", "cipher": "auto", "tls": true,
+	}, codec.ClashYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := UpgradePolicy().Normalize([]codec.Node{explicitTLS80}); err != nil || len(got) != 1 || got[0].Config["tls"] != true {
+		t.Fatalf("expected explicit tls=true on port 80 to be preserved, got=%+v err=%v", got, err)
+	}
+	nonHTTPPort, err := codec.NewNode(map[string]any{
+		"name": "vmess-45751", "type": "vmess", "server": "example.invalid", "port": 45751,
+		"uuid": "00000000-0000-0000-0000-000000000001", "cipher": "auto",
+	}, codec.ClashYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := UpgradePolicy().Normalize([]codec.Node{nonHTTPPort}); err != nil || len(got) != 1 || got[0].Config["tls"] != true {
+		t.Fatalf("expected non-TLS vmess on port 45751 to be upgraded to tls=true, got=%+v err=%v", got, err)
 	}
 }
 

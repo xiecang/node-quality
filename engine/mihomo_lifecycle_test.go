@@ -198,3 +198,49 @@ func TestRelayCapabilities(t *testing.T) {
 		}
 	}
 }
+
+func TestMihomoRejectsVLESSWebSocketReality(t *testing.T) {
+	wsReality, err := codec.NewNode(map[string]any{
+		"name": "vless-ws-reality", "type": "vless", "server": "192.0.2.1", "port": 443,
+		"uuid": "00000000-0000-0000-0000-000000000001", "tls": true, "network": "ws",
+		"servername": "example.com", "client-fingerprint": "chrome",
+		"reality-opts": map[string]any{"public-key": "1234567890123456789012345678901234567890123", "short-id": "abcd1234"},
+		"ws-opts":      map[string]any{"path": "/ws"},
+	}, codec.ClashYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trojanWSReality, err := codec.NewNode(map[string]any{
+		"name": "trojan-ws-reality", "type": "trojan", "server": "192.0.2.3", "port": 443,
+		"password": "secret", "tls": true, "network": "ws",
+		"sni": "example.com", "client-fingerprint": "chrome",
+		"reality-opts": map[string]any{"public-key": "1234567890123456789012345678901234567890123", "short-id": "abcd1234"},
+		"ws-opts":      map[string]any{"path": "/ws"},
+	}, codec.ClashYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcpReality, err := codec.NewNode(map[string]any{
+		"name": "vless-tcp-reality", "type": "vless", "server": "192.0.2.2", "port": 443,
+		"uuid": "00000000-0000-0000-0000-000000000001", "tls": true, "network": "tcp",
+		"servername": "example.com", "client-fingerprint": "chrome",
+		"reality-opts": map[string]any{"public-key": "1234567890123456789012345678901234567890123", "short-id": "abcd1234"},
+	}, codec.ClashYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := OpenBatch(context.Background(), []codec.Node{wsReality, trojanWSReality, tcpReality}, Mihomo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer batch.Close()
+	if _, err := batch.Dialer(wsReality.Key); err == nil || !strings.Contains(err.Error(), "cannot be represented") {
+		t.Fatalf("expected mihomo to reject vless+ws+reality, got: %v", err)
+	}
+	if _, err := batch.Dialer(trojanWSReality.Key); err == nil || !strings.Contains(err.Error(), "cannot be represented") {
+		t.Fatalf("expected mihomo to reject trojan+ws+reality, got: %v", err)
+	}
+	if _, err := batch.Dialer(tcpReality.Key); err != nil {
+		t.Fatalf("expected mihomo to accept vless+tcp+reality, got: %v", err)
+	}
+}

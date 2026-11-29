@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -392,5 +393,79 @@ func TestNormalizedNodeAccessorsAndCompatibilityDetails(t *testing.T) {
 	}
 	if !strings.Contains(string(hy1URI), "up=80") || !strings.Contains(string(hy1URI), "down=1000") {
 		t.Fatalf("expected normalized Mbps in hy1 URI, got %s", hy1URI)
+	}
+}
+
+func TestLoadLargeYAMLChunkedPlainScalarBracketsAndQuotes(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("proxies:\n")
+	// Pad beyond the 256 KiB chunked YAML fast-path threshold, including unquoted
+	// brackets and apostrophes inside plain scalar fields (real-world password/name values).
+	for i := 0; i < 1800; i++ {
+		if i == 5 {
+			b.WriteString("  - name: Bob's [US] Node\n")
+			b.WriteString("    type: trojan\n")
+			b.WriteString("    server: 192.0.2.5\n")
+			b.WriteString("    port: 443\n")
+			b.WriteString("    password: pH[]S[Bh:_:D6T4k\n")
+			continue
+		}
+		fmt.Fprintf(&b, "  - name: node-%04d [tag]\n    type: trojan\n    server: 192.0.2.%d\n    port: %d\n    password: secret-%d\n", i, (i%250)+1, 1000+i, i)
+	}
+	tmp := t.TempDir() + "/large.yaml"
+	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var got []Node
+	summary, err := LoadSourceRequestDetailed(context.Background(), SourceRequest{Source: tmp, AllowLocalFiles: true}, nil, func(batch []Node) error {
+		got = append(got, batch...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("LoadSourceRequestDetailed failed on valid large YAML with plain-scalar brackets: %v", err)
+	}
+	if summary.Supported != 1800 || len(got) != 1800 {
+		t.Fatalf("got %d nodes (supported=%d), want 1800", len(got), summary.Supported)
+	}
+	if got[5].Config["password"] != "pH[]S[Bh:_:D6T4k" || got[5].Name != "Bob's [US] Node" {
+		t.Fatalf("unexpected decoded plain-scalar node: %+v", got[5])
+	}
+
+	// Genuinely invalid large YAML (unclosed flow mapping) must still fail via fallback.
+	badTmp := t.TempDir() + "/bad-large.yaml"
+	badContent := b.String() + "  - {name: broken, type: trojan\n"
+	if err := os.WriteFile(badTmp, []byte(badContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadSourceRequestDetailed(context.Background(), SourceRequest{Source: badTmp, AllowLocalFiles: true}, nil, func([]Node) error { return nil }); err == nil {
+		t.Fatal("expected genuinely invalid large YAML to be rejected")
+	}
+
+	// Large flow-style Clash YAML with mid-word apostrophes inside flow mappings must
+	// not swallow subsequent top-level sections (e.g. proxy-groups).
+	var flowBuf strings.Builder
+	flowBuf.WriteString("proxies:\n")
+	for i := 0; i < 2400; i++ {
+		if i == 10 {
+			flowBuf.WriteString("  - {name: Bob's Flow Node, type: trojan, server: 192.0.2.10, port: 443, password: secret}\n")
+			continue
+		}
+		fmt.Fprintf(&flowBuf, "  - {name: flow-%04d, type: trojan, server: 192.0.2.%d, port: %d, password: secret-%d}\n", i, (i%250)+1, 1000+i, i)
+	}
+	flowBuf.WriteString("proxy-groups:\n  - {name: Tom's Group, type: select, proxies: [DIRECT]}\n")
+	flowTmp := t.TempDir() + "/large-flow.yaml"
+	if err := os.WriteFile(flowTmp, []byte(flowBuf.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var flowGot []Node
+	flowSummary, err := LoadSourceRequestDetailed(context.Background(), SourceRequest{Source: flowTmp, AllowLocalFiles: true}, nil, func(batch []Node) error {
+		flowGot = append(flowGot, batch...)
+		return nil
+	})
+	if err != nil || flowSummary.Supported != 2400 || len(flowGot) != 2400 {
+		t.Fatalf("large flow YAML with apostrophes failed: got=%d supported=%d err=%v", len(flowGot), flowSummary.Supported, err)
+	}
+	if flowGot[10].Name != "Bob's Flow Node" {
+		t.Fatalf("unexpected flow apostrophe node name: %q", flowGot[10].Name)
 	}
 }

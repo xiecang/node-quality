@@ -99,6 +99,16 @@ func validateMihomoConfig(config map[string]any) error {
 			}
 		}
 	}
+	if kind == "vless" || kind == "vmess" || kind == "trojan" {
+		network, _ := config["network"].(string)
+		if strings.EqualFold(strings.TrimSpace(network), "ws") {
+			if ro, ok := config["reality-opts"].(map[string]any); ok && hasNonEmptyConfigValue(ro, "public-key") {
+				// Mihomo v1.19.x WebSocket transport for vless/vmess/trojan ignores reality-opts
+				// and dials plain TLS against the decoy host instead of performing a REALITY handshake.
+				return fmt.Errorf("%s websocket transport with reality-opts cannot be represented in mihomo", kind)
+			}
+		}
+	}
 	return nil
 }
 

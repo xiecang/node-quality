@@ -182,9 +182,24 @@ func isTLSEnabled(node codec.Node) bool {
 	return node.Config["tls"] == true
 }
 
+// isPlaintextOnlyHTTPPort reports well-known HTTP-only ports (including Cloudflare's
+// plaintext HTTP ports) where speculatively enabling TLS on a non-TLS config will
+// virtually never complete a TLS handshake. Inputs that already specify tls=true on
+// these ports remain accepted; only speculative UpgradeTLS skips them.
+func isPlaintextOnlyHTTPPort(port int) bool {
+	switch port {
+	case 80, 8080, 8880, 2052, 2082, 2086, 2095:
+		return true
+	default:
+		return false
+	}
+}
+
 // applyForcedTLS mutates a cloned node config to enable TLS on protocols that
 // support a TLS transport switch. Already-valid Clash native-TLS protocols
 // (trojan/hysteria2/etc. with omitted tls) are left untouched to preserve identities.
+// Speculative upgrades skip well-known plaintext-only HTTP ports so obviously
+// non-TLS inputs are dropped at ingestion rather than wasting catalog and probe budgets.
 // SingBoxJSON "socks" outbounds have no tls schema field and are not mutated.
 func applyForcedTLS(node *codec.Node) {
 	if node == nil || node.Config == nil {
@@ -194,12 +209,18 @@ func applyForcedTLS(node *codec.Node) {
 	kind := node.Protocol()
 	switch kind {
 	case "http", "vless", "vmess":
+		if !isTLSEnabled(*node) && isPlaintextOnlyHTTPPort(node.Port()) {
+			return
+		}
 		if node.Format == codec.SingBoxJSON {
 			enableSingBoxTLS(c)
 		} else {
 			c["tls"] = true
 		}
 	case "socks5", "socks":
+		if !isTLSEnabled(*node) && isPlaintextOnlyHTTPPort(node.Port()) {
+			return
+		}
 		if node.Format != codec.SingBoxJSON {
 			c["tls"] = true
 		}
