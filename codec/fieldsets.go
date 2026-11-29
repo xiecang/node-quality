@@ -51,11 +51,12 @@ var (
 		"wireguard": makeKeySet(clashBaseFields, "ip ipv6 public-key pre-shared-key private-key reserved peers mtu"),
 		"snell":     makeKeySet(clashBaseFields, "psk version reuse obfs-opts"),
 		"ssh":       makeKeySet(clashBaseFields, "username private-key private-key-passphrase host-key host-key-algorithms client-version"),
+		"naive":     makeKeySet(clashBaseFields, "username tls skip-cert-verify servername sni quic quic-congestion-control udp-over-tcp insecure-concurrency stream-receive-window quic-session-receive-window extra-headers ech-opts"),
 	}
 
 	clashSubKeySets = map[string]keySet{
 		"snell.obfs-opts":   makeKeySet("mode host"),
-		"reality-opts":      makeKeySet("public-key short-id"),
+		"reality-opts":      makeKeySet("public-key short-id support-x25519mlkem768"),
 		"ech-opts":          makeKeySet("enable config query-server-name"),
 		"smux":              makeKeySet("enabled protocol max-connections min-streams max-streams padding brutal-opts"),
 		"smux.brutal-opts":  makeKeySet("enabled up down"),

@@ -13,6 +13,7 @@ import (
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/include"
 	sblog "github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -41,6 +42,7 @@ var singBoxAllowedTypes = map[string]bool{
 	"shadowtls":   true,
 	"snell":       true,
 	"ssh":         true,
+	"naive":       hasNaiveOutbound,
 	"ss":          true,
 	"socks5":      true,
 }
@@ -462,6 +464,63 @@ func (b *Batch) openSingBox(ctx context.Context, nodes []codec.Node) error {
 	return nil
 }
 
+func validateNaiveOutbound(opts *option.NaiveOutboundOptions) error {
+	if opts == nil {
+		return errors.New("missing naive outbound options")
+	}
+	if opts.Server == "" || opts.ServerPort == 0 {
+		return errors.New("naive outbound requires server and server_port")
+	}
+	switch opts.QUICCongestionControl {
+	case "", "bbr", "bbr2", "cubic", "reno":
+	default:
+		return fmt.Errorf("unsupported naive quic_congestion_control %q", opts.QUICCongestionControl)
+	}
+	if opts.TLS == nil || !opts.TLS.Enabled {
+		return C.ErrTLSRequired
+	}
+	if opts.TLS.DisableSNI {
+		return errors.New("disable_sni is not supported on naive outbound")
+	}
+	if opts.TLS.Insecure {
+		return errors.New("insecure is not supported on naive outbound")
+	}
+	if len(opts.TLS.ALPN) > 0 {
+		return errors.New("alpn is not supported on naive outbound")
+	}
+	if opts.TLS.MinVersion != "" {
+		return errors.New("min_version is not supported on naive outbound")
+	}
+	if opts.TLS.MaxVersion != "" {
+		return errors.New("max_version is not supported on naive outbound")
+	}
+	if len(opts.TLS.CipherSuites) > 0 {
+		return errors.New("cipher_suites is not supported on naive outbound")
+	}
+	if len(opts.TLS.CurvePreferences) > 0 {
+		return errors.New("curve_preferences is not supported on naive outbound")
+	}
+	if len(opts.TLS.ClientCertificate) > 0 || opts.TLS.ClientCertificatePath != "" {
+		return errors.New("client_certificate is not supported on naive outbound")
+	}
+	if len(opts.TLS.ClientKey) > 0 || opts.TLS.ClientKeyPath != "" {
+		return errors.New("client_key is not supported on naive outbound")
+	}
+	if opts.TLS.Fragment || opts.TLS.RecordFragment {
+		return errors.New("fragment is not supported on naive outbound")
+	}
+	if opts.TLS.KernelTx || opts.TLS.KernelRx {
+		return errors.New("kernel TLS is not supported on naive outbound")
+	}
+	if opts.TLS.UTLS != nil && opts.TLS.UTLS.Enabled {
+		return errors.New("uTLS is not supported on naive outbound")
+	}
+	if opts.TLS.Reality != nil && opts.TLS.Reality.Enabled {
+		return errors.New("reality is not supported on naive outbound")
+	}
+	return nil
+}
+
 // CheckSingBox constructs (without starting listeners) a full sing-box configuration to verify schema and rule validity.
 func CheckSingBox(ctx context.Context, content []byte) error {
 	ctx = include.Context(service.ExtendContext(ctx))
@@ -471,6 +530,37 @@ func CheckSingBox(ctx context.Context, content []byte) error {
 	}
 	if err := validateWireGuardEndpoints(options.Endpoints); err != nil {
 		return sanitizeEngineError(err)
+	}
+	if !hasNaiveOutbound {
+		knownTags := make(map[string]bool, len(options.Outbounds)+len(options.Endpoints))
+		for _, out := range options.Outbounds {
+			if out.Tag != "" {
+				knownTags[out.Tag] = true
+			}
+		}
+		for _, ep := range options.Endpoints {
+			if ep.Tag != "" {
+				knownTags[ep.Tag] = true
+			}
+		}
+		for i, out := range options.Outbounds {
+			if naiveOpts, ok := out.Options.(*option.NaiveOutboundOptions); ok {
+				if err := validateNaiveOutbound(naiveOpts); err != nil {
+					return sanitizeEngineError(fmt.Errorf("outbound/%s[%s]: %w", out.Type, out.Tag, err))
+				}
+				if naiveOpts.Detour != "" && !knownTags[naiveOpts.Detour] {
+					return sanitizeEngineError(fmt.Errorf("outbound/%s[%s]: detour outbound not found: %s", out.Type, out.Tag, naiveOpts.Detour))
+				}
+				// Substitute validated naive outbound with a same-tag direct placeholder so box.New
+				// still validates all selector/urltest references, route rules, and other outbounds
+				// in CGO_ENABLED=0 builds without Cronet.
+				options.Outbounds[i] = option.Outbound{
+					Type:    C.TypeDirect,
+					Tag:     out.Tag,
+					Options: &option.DirectOutboundOptions{},
+				}
+			}
+		}
 	}
 	service.MustRegister[adapter.EndpointManager](ctx, nil)
 	instance, err := box.New(box.Options{Context: ctx, Options: options})

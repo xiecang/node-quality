@@ -65,7 +65,7 @@ func (p Policy) Check(node codec.Node) error {
 	switch kind {
 	case "http":
 		return errors.New("HTTP proxy forbidden")
-	case "trojan", "hysteria", "hysteria2", "hy2", "tuic", "anytls":
+	case "trojan", "hysteria", "hysteria2", "hy2", "tuic", "anytls", "naive":
 		if node.Format == codec.SingBoxJSON && !tlsEnabled {
 			return errors.New("TLS required")
 		}

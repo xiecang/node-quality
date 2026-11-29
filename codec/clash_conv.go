@@ -64,6 +64,9 @@ var singBoxScalarFieldMapping = map[string]string{
 // ClashConfig converts a Node into a Clash/Mihomo proxy map, failing if any field has no lossless mapping.
 func ClashConfig(node Node) (map[string]any, error) {
 	if node.Format == ClashYAML {
+		if strings.EqualFold(strings.TrimSpace(fmt.Sprint(node.Config["type"])), "naive") {
+			return nil, errors.New("naive protocol is not supported by Clash/Mihomo")
+		}
 		if err := validateWireGuardDNS(node.Config); err != nil {
 			return nil, err
 		}

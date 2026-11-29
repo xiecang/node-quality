@@ -1299,7 +1299,7 @@ func (s *sourceSpool) rollback(start int, offset int64) error {
 func supportedSourceKind(kind string, format Format) bool {
 	if format == ClashYAML {
 		switch kind {
-		case "ss", "ssr", "vmess", "vless", "trojan", "hysteria", "hysteria2", "tuic", "wireguard", "socks5", "http", "snell", "mieru", "anytls", "direct", "ssh", "sudoku", "masque", "trusttunnel":
+		case "ss", "ssr", "vmess", "vless", "trojan", "hysteria", "hysteria2", "tuic", "wireguard", "socks5", "http", "snell", "mieru", "anytls", "direct", "ssh", "sudoku", "masque", "trusttunnel", "naive":
 			return true
 		}
 	} else {

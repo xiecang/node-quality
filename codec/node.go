@@ -103,6 +103,8 @@ func newNodeOwned(config map[string]any, format Format) (Node, error) {
 		}
 	}
 
+	canonicalizeNodeConfig(config, format)
+
 	name, _ := config["name"].(string)
 	if format == SingBoxJSON {
 		name, _ = config["tag"].(string)
@@ -546,13 +548,15 @@ func (n Node) Plugin() string {
 }
 
 func normalizeSSCipher(cipher string) string {
-	if !strings.HasPrefix(cipher, "AEAD_") {
-		return cipher
+	trimmed := strings.TrimSpace(cipher)
+	upper := strings.ToUpper(trimmed)
+	if strings.HasPrefix(upper, "AEAD_") {
+		if upper == "AEAD_CHACHA20_POLY1305" {
+			return "chacha20-ietf-poly1305"
+		}
+		return strings.ToLower(strings.ReplaceAll(strings.TrimPrefix(upper, "AEAD_"), "_", "-"))
 	}
-	if cipher == "AEAD_CHACHA20_POLY1305" {
-		return "chacha20-ietf-poly1305"
-	}
-	return strings.ToLower(strings.ReplaceAll(strings.TrimPrefix(cipher, "AEAD_"), "_", "-"))
+	return strings.ToLower(trimmed)
 }
 
 func stringSliceValue(raw any) []string {
@@ -620,6 +624,44 @@ func (n Node) DialerRef() string {
 	}
 	ref, _ := n.Config[field].(string)
 	return ref
+}
+
+func canonicalizeNodeConfig(config map[string]any, format Format) {
+	if raw, ok := config["server"].(string); ok {
+		server := strings.TrimSpace(raw)
+		if strings.HasPrefix(server, "[") && strings.HasSuffix(server, "]") && len(server) > 2 {
+			server = server[1 : len(server)-1]
+		}
+		if server != "" {
+			config["server"] = strings.ToLower(server)
+		}
+	}
+	if format == SingBoxJSON {
+		if raw, exists := config["server_port"]; exists {
+			if p, ok := parsePortValue(raw); ok {
+				config["server_port"] = p
+			}
+		}
+		return
+	}
+	if raw, exists := config["port"]; exists {
+		if p, ok := parsePortValue(raw); ok {
+			config["port"] = p
+		}
+	}
+	if config["type"] == "wireguard" {
+		if peers, ok := config["peers"].([]any); ok {
+			for _, item := range peers {
+				if peer, ok := item.(map[string]any); ok {
+					if raw, exists := peer["port"]; exists {
+						if p, ok := parsePortValue(raw); ok {
+							peer["port"] = p
+						}
+					}
+				}
+			}
+		}
+	}
 }
 
 func parsePortValue(raw any) (int, bool) {

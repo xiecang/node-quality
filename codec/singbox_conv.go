@@ -454,6 +454,83 @@ func convertClashNodeToSingBox(tag string, rawConfig map[string]any) (outbounds 
 		if cv, _ := strOpt(c, "client-version"); cv != "" {
 			out["client_version"] = cv
 		}
+
+	case "naive":
+		out["type"] = "naive"
+		if user, _ := strOpt(c, "username"); user != "" {
+			out["username"] = user
+		}
+		if pass, _ := strOpt(c, "password"); pass != "" {
+			out["password"] = pass
+		}
+		if quic, err := boolOpt(c, "quic"); err != nil {
+			return nil, nil, err
+		} else if quic {
+			out["quic"] = true
+		}
+		if qcc, _ := strOpt(c, "quic-congestion-control"); qcc != "" {
+			out["quic_congestion_control"] = qcc
+		}
+		if uot, err := boolOpt(c, "udp-over-tcp"); err != nil {
+			return nil, nil, err
+		} else if uot {
+			out["udp_over_tcp"] = true
+		}
+		if conc, ok, err := intOpt(c, "insecure-concurrency"); err != nil {
+			return nil, nil, err
+		} else if ok && conc > 0 {
+			out["insecure_concurrency"] = conc
+		}
+		if srw, _ := strOpt(c, "stream-receive-window"); srw != "" {
+			out["stream_receive_window"] = srw
+		}
+		if qsrw, _ := strOpt(c, "quic-session-receive-window"); qsrw != "" {
+			out["quic_session_receive_window"] = qsrw
+		}
+		if skipVerify, err := boolOpt(c, "skip-cert-verify"); err != nil {
+			return nil, nil, err
+		} else if skipVerify {
+			return nil, nil, errors.New("naive outbound does not support skip-cert-verify")
+		}
+		if hdrs, err := headerMapOpt(c["extra-headers"], true); err != nil {
+			return nil, nil, err
+		} else if len(hdrs) > 0 {
+			out["extra_headers"] = hdrs
+		}
+		// sing-box naive outbound TLS only permits enabled, server_name, certificate(_path), and ech.
+		tlsObj := map[string]any{"enabled": true}
+		serverName, _ := strOpt(c, "servername")
+		if serverName == "" {
+			serverName, _ = strOpt(c, "sni")
+		}
+		if serverName == "" {
+			serverName = server
+		}
+		if serverName != "" {
+			tlsObj["server_name"] = serverName
+		}
+		if rawECH := c["ech-opts"]; rawECH != nil {
+			em, ok := rawECH.(map[string]any)
+			if !ok {
+				return nil, nil, errors.New("invalid ech-opts")
+			}
+			if err := checkClashSubKeys(em, clashSubKeySets["ech-opts"], "ech-opts"); err != nil {
+				return nil, nil, err
+			}
+			if en, err := boolOpt(em, "enable"); err != nil {
+				return nil, nil, err
+			} else if en {
+				echOut := map[string]any{"enabled": true}
+				if cfg, _ := strOpt(em, "config"); cfg != "" {
+					echOut["config"] = []string{cfg}
+				}
+				if qsn, _ := strOpt(em, "query-server-name"); qsn != "" {
+					echOut["query_server_name"] = qsn
+				}
+				tlsObj["ech"] = echOut
+			}
+		}
+		out["tls"] = tlsObj
 	}
 
 	if tfo {
@@ -487,6 +564,11 @@ func convertClashTLSToSingBox(c map[string]any, forceEnabled bool) (map[string]a
 		}
 		if err := checkClashSubKeys(rm, clashSubKeySets["reality-opts"], "reality-opts"); err != nil {
 			return nil, err
+		}
+		if mlkem, err := boolOpt(rm, "support-x25519mlkem768"); err != nil {
+			return nil, err
+		} else if mlkem {
+			return nil, errors.New("REALITY support-x25519mlkem768 cannot be represented in sing-box")
 		}
 		pk, _ := strOpt(rm, "public-key")
 		if pk != "" {

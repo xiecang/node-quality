@@ -307,6 +307,10 @@ func (c *udpSupportLRU) put(key string, value bool) {
 }
 
 func RelayCapabilities(node codec.Node) RelayInfo {
+	if strings.EqualFold(node.Protocol(), "naive") {
+		quic, _ := node.Config["quic"].(bool)
+		return RelayInfo{RequiresUDP: quic}
+	}
 	silenceMihomo()
 	config, err := codec.ClashConfig(node)
 	if err != nil {
