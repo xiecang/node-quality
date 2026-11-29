@@ -154,4 +154,58 @@ func TestNodeCanonicalIdentityDeduplication(t *testing.T) {
 	if sbStr.Key != sbInt.Key {
 		t.Fatalf("sing-box canonicalization mismatch: %s != %s", sbStr.Key, sbInt.Key)
 	}
+
+	// Pre-existing SQLite node keys hashed WITH explicit false defaults (e.g. skip-cert-verify: false)
+	// must continue passing ValidateIdentity on upgrade, while tampered keys still fail.
+	legacyCfg := map[string]any{
+		"name":             "legacy-trojan",
+		"type":             "trojan",
+		"server":           "198.51.100.42",
+		"port":             443,
+		"password":         "pw",
+		"skip-cert-verify": false,
+		"tls":              false,
+	}
+	legacySum, err := identitySum(legacyCfg, ClashYAML, nil, false)
+	if err != nil {
+		t.Fatalf("legacy identitySum: %v", err)
+	}
+	legacyNode := Node{
+		Key:    hexEncode(legacySum[:]),
+		Name:   "legacy-trojan",
+		Format: ClashYAML,
+		Config: legacyCfg,
+	}
+	if err := ValidateIdentity(legacyNode); err != nil {
+		t.Fatalf("ValidateIdentity rejected valid legacy persisted key: %v", err)
+	}
+	tampered := legacyNode
+	tampered.Config = CloneMap(legacyCfg)
+	tampered.Config["password"] = "tampered"
+	if err := ValidateIdentity(tampered); err == nil {
+		t.Fatal("ValidateIdentity accepted tampered legacy node")
+	}
+
+	// Mixed-case WireGuard preserves explicit udp:false in identity.
+	wgMixedOn, err := NewNode(map[string]any{"name": "w1", "type": "WireGuard", "server": "198.51.100.50", "port": 51820}, ClashYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wgMixedOff, err := NewNode(map[string]any{"name": "w2", "type": "WireGuard", "server": "198.51.100.50", "port": 51820, "udp": false}, ClashYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wgMixedOn.Key == wgMixedOff.Key {
+		t.Fatal("mixed-case WireGuard with explicit udp:false must remain distinct from default udp:true")
+	}
+}
+
+func hexEncode(b []byte) string {
+	const digits = "0123456789abcdef"
+	out := make([]byte, len(b)*2)
+	for i, v := range b {
+		out[i*2] = digits[v>>4]
+		out[i*2+1] = digits[v&0x0f]
+	}
+	return string(out)
 }

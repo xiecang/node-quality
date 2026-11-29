@@ -9,6 +9,7 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -114,8 +115,9 @@ func isIdentityDefaultValue(format Format, config map[string]any, field string, 
 		if !ok || b {
 			return false
 		}
-		switch config["type"] {
-		case "wireguard", "hysteria", "hysteria2", "tuic", "masque":
+		kind, _ := config["type"].(string)
+		switch strings.ToLower(strings.TrimSpace(kind)) {
+		case "wireguard", "hysteria", "hysteria2", "tuic", "masque", "hy", "hy2":
 			return false
 		default:
 			return true
@@ -141,17 +143,17 @@ var identityBufPool = sync.Pool{
 // IdentityKey computes the deterministic 64-hex SHA-256 identity of a node's
 // effective configuration and resolved upstream dependency chain, excluding display names.
 func IdentityKey(config map[string]any, format Format, dependencies []string) (string, error) {
-	sum, err := identitySum(config, format, dependencies)
+	sum, err := identitySum(config, format, dependencies, true)
 	if err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(sum[:]), nil
 }
 
-func identitySum(config map[string]any, format Format, dependencies []string) ([32]byte, error) {
+func identitySum(config map[string]any, format Format, dependencies []string, stripDefaults bool) ([32]byte, error) {
 	buf := identityBufPool.Get().(*bytes.Buffer)
 	buf.Reset()
-	if writeFastIdentityJSON(buf, config, format, dependencies) {
+	if writeFastIdentityJSON(buf, config, format, dependencies, stripDefaults) {
 		sum := sha256.Sum256(buf.Bytes())
 		if buf.Cap() <= 64<<10 {
 			identityBufPool.Put(buf)
@@ -164,7 +166,7 @@ func identitySum(config map[string]any, format Format, dependencies []string) ([
 
 	identity := make(map[string]any, len(config))
 	for k, v := range config {
-		if !isIdentityExcludedField(k) && !isIdentityDefaultValue(format, config, k, v) {
+		if !isIdentityExcludedField(k) && (!stripDefaults || !isIdentityDefaultValue(format, config, k, v)) {
 			identity[k] = v
 		}
 	}
@@ -192,14 +194,23 @@ func ValidateIdentity(node Node) error {
 		}
 		want[i] = (hi << 4) | lo
 	}
-	sum, err := identitySum(node.Config, node.Format, node.Dependencies)
+	sum, err := identitySum(node.Config, node.Format, node.Dependencies, true)
 	if err != nil {
 		return err
 	}
-	if sum != want {
-		return errors.New("node identity does not match configuration and path")
+	if sum == want {
+		return nil
 	}
-	return nil
+	// Accept pre-existing SQLite node keys computed before explicit false defaults
+	// (e.g. skip-cert-verify: false, tls: false) were excluded from canonical identity.
+	legacySum, err := identitySum(node.Config, node.Format, node.Dependencies, false)
+	if err != nil {
+		return err
+	}
+	if legacySum == want {
+		return nil
+	}
+	return errors.New("node identity does not match configuration and path")
 }
 
 func fromLowerHex(c byte) (byte, bool) {
@@ -213,13 +224,13 @@ func fromLowerHex(c byte) (byte, bool) {
 	}
 }
 
-func writeFastIdentityJSON(buf *bytes.Buffer, config map[string]any, format Format, dependencies []string) bool {
+func writeFastIdentityJSON(buf *bytes.Buffer, config map[string]any, format Format, dependencies []string, stripDefaults bool) bool {
 	buf.WriteString(`{"Format":`)
 	if !writeFastJSONString(buf, string(format)) {
 		return false
 	}
 	buf.WriteString(`,"Config":{`)
-	if !writeFastJSONMapBody(buf, format, config, true) {
+	if !writeFastJSONMapBody(buf, format, config, true, stripDefaults) {
 		return false
 	}
 	buf.WriteString(`},"Dependencies":`)
@@ -241,11 +252,11 @@ func writeFastIdentityJSON(buf *bytes.Buffer, config map[string]any, format Form
 	return true
 }
 
-func writeFastJSONMapBody(buf *bytes.Buffer, format Format, m map[string]any, excludeTopLevel bool) bool {
+func writeFastJSONMapBody(buf *bytes.Buffer, format Format, m map[string]any, excludeTopLevel, stripDefaults bool) bool {
 	var stackKeys [32]string
 	keys := stackKeys[:0]
 	for k, v := range m {
-		if excludeTopLevel && (isIdentityExcludedField(k) || isIdentityDefaultValue(format, m, k, v)) {
+		if excludeTopLevel && (isIdentityExcludedField(k) || (stripDefaults && isIdentityDefaultValue(format, m, k, v))) {
 			continue
 		}
 		keys = append(keys, k)
@@ -345,7 +356,7 @@ func writeFastJSONValue(buf *bytes.Buffer, v any) bool {
 			return true
 		}
 		buf.WriteByte('{')
-		if !writeFastJSONMapBody(buf, "", val, false) {
+		if !writeFastJSONMapBody(buf, "", val, false, false) {
 			return false
 		}
 		buf.WriteByte('}')
