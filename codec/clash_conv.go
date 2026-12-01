@@ -70,7 +70,11 @@ func ClashConfig(node Node) (map[string]any, error) {
 		if err := validateWireGuardDNS(node.Config); err != nil {
 			return nil, err
 		}
-		return CloneMap(node.Config), nil
+		out := CloneMap(node.Config)
+		if err := sanitizeClashConfig(out); err != nil {
+			return nil, err
+		}
+		return out, nil
 	}
 	if node.Format != SingBoxJSON {
 		return nil, fmt.Errorf("unsupported input format %s", node.Format)
@@ -270,7 +274,50 @@ func ClashConfig(node Node) (map[string]any, error) {
 	if len(node.Dependencies) == 1 {
 		result["dialer-proxy"] = node.Dependencies[0]
 	}
+	if err := sanitizeClashConfig(result); err != nil {
+		return nil, err
+	}
 	return result, nil
+}
+
+func sanitizeClashConfig(cfg map[string]any) error {
+	proto := strings.ToLower(strings.TrimSpace(fmt.Sprint(cfg["type"])))
+	switch proto {
+	case "http":
+		// HTTP CONNECT proxies cannot relay UDP; strip misleading udp flags.
+		delete(cfg, "udp")
+	case "hysteria2":
+		for _, field := range []string{"up", "down", "fingerprint"} {
+			if s, ok := cfg[field].(string); ok && strings.TrimSpace(s) == "" {
+				delete(cfg, field)
+			}
+		}
+		obfsRaw, hasObfs := cfg["obfs"]
+		passRaw, hasPass := cfg["obfs-password"]
+		if hasObfs || hasPass {
+			obfsStr := ""
+			if obfsRaw != nil {
+				obfsStr = strings.TrimSpace(fmt.Sprint(obfsRaw))
+			}
+			passStr := ""
+			if passRaw != nil {
+				passStr = strings.TrimSpace(fmt.Sprint(passRaw))
+			}
+			switch {
+			case obfsStr == "" && passStr == "":
+				delete(cfg, "obfs")
+				delete(cfg, "obfs-password")
+			case obfsStr != "" && !strings.EqualFold(obfsStr, "salamander"):
+				// Upstream Mihomo only activates salamander obfs and treats any other obfs
+				// string (e.g. scraped "gecko") as plain Hysteria2; strip both fields cleanly.
+				delete(cfg, "obfs")
+				delete(cfg, "obfs-password")
+			case strings.EqualFold(obfsStr, "salamander"):
+				cfg["obfs"] = "salamander"
+			}
+		}
+	}
+	return nil
 }
 
 func applySingBoxTLSToClash(raw any, typeName string, result map[string]any) error {

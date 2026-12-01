@@ -469,3 +469,68 @@ func TestLoadLargeYAMLChunkedPlainScalarBracketsAndQuotes(t *testing.T) {
 		t.Fatalf("unexpected flow apostrophe node name: %q", flowGot[10].Name)
 	}
 }
+
+func TestSanitizeHTTPAndHysteria2Fields(t *testing.T) {
+	httpNode, err := NewNode(map[string]any{
+		"name": "http-bad-udp", "type": "http", "server": "proxy.example.invalid", "port": 8080, "udp": true,
+	}, ClashYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clashHTTP, err := ClashConfig(httpNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := clashHTTP["udp"]; exists {
+		t.Fatalf("expected http proxy udp flag stripped, got %+v", clashHTTP)
+	}
+
+	hy2Noisy, err := NewNode(map[string]any{
+		"name": "hy2-noisy", "type": "hysteria2", "server": "hy2.example.invalid", "port": 443,
+		"password": "secret", "obfs": "gecko", "up": "", "down": "", "fingerprint": "",
+	}, ClashYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clashHy2, err := ClashConfig(hy2Noisy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"obfs", "obfs-password", "up", "down", "fingerprint"} {
+		if _, exists := clashHy2[key]; exists {
+			t.Fatalf("expected hysteria2 field %q stripped, got %+v", key, clashHy2)
+		}
+	}
+	sbOut, _, err := EncodeSingBoxNodes([]Node{hy2Noisy}, nil)
+	if err != nil || len(sbOut) != 1 {
+		t.Fatalf("EncodeSingBoxNodes(hy2-noisy) failed: err=%v out=%+v", err, sbOut)
+	}
+	if _, exists := sbOut[0]["obfs"]; exists {
+		t.Fatalf("expected non-salamander passwordless obfs omitted in sing-box, got %+v", sbOut[0])
+	}
+
+	hy2Unsupported, err := NewNode(map[string]any{
+		"name": "hy2-bad-obfs", "type": "hysteria2", "server": "hy2.example.invalid", "port": 443,
+		"password": "secret", "obfs": "gecko", "obfs-password": "pw",
+	}, ClashYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clashJunk, err := ClashConfig(hy2Unsupported)
+	if err != nil {
+		t.Fatalf("expected non-salamander obfs stripped cleanly in ClashConfig, got err=%v", err)
+	}
+	if _, exists := clashJunk["obfs"]; exists {
+		t.Fatalf("expected non-salamander obfs stripped in ClashConfig, got %+v", clashJunk)
+	}
+	if _, exists := clashJunk["obfs-password"]; exists {
+		t.Fatalf("expected non-salamander obfs-password stripped in ClashConfig, got %+v", clashJunk)
+	}
+	sbJunk, _, err := EncodeSingBoxNodes([]Node{hy2Unsupported}, nil)
+	if err != nil || len(sbJunk) != 1 {
+		t.Fatalf("expected non-salamander obfs stripped cleanly in EncodeSingBoxNodes, err=%v out=%+v", err, sbJunk)
+	}
+	if _, exists := sbJunk[0]["obfs"]; exists {
+		t.Fatalf("expected non-salamander obfs omitted in sing-box, got %+v", sbJunk[0])
+	}
+}

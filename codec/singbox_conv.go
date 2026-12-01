@@ -306,11 +306,18 @@ func convertClashNodeToSingBox(tag string, rawConfig map[string]any) (outbounds 
 		}
 		obfsType, _ := strOpt(c, "obfs")
 		obfsPass, _ := strOpt(c, "obfs-password")
+		obfsType = strings.TrimSpace(obfsType)
+		obfsPass = strings.TrimSpace(obfsPass)
+		if obfsType != "" && !strings.EqualFold(obfsType, "salamander") {
+			// Match Mihomo runtime: only salamander is a valid Hysteria2 obfs; strip scraped junk.
+			obfsType = ""
+			obfsPass = ""
+		}
 		if (obfsType != "") != (obfsPass != "") {
 			return nil, nil, errors.New("Hysteria2 obfs requires both obfs and obfs-password")
 		}
 		if obfsType != "" {
-			out["obfs"] = map[string]any{"type": obfsType, "password": obfsPass}
+			out["obfs"] = map[string]any{"type": "salamander", "password": obfsPass}
 		}
 
 	case "tuic":
