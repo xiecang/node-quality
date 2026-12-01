@@ -244,3 +244,23 @@ func TestMihomoRejectsVLESSWebSocketReality(t *testing.T) {
 		t.Fatalf("expected mihomo to accept vless+tcp+reality, got: %v", err)
 	}
 }
+
+func TestMihomoAcceptsHysteria2JSONFloatHopInterval(t *testing.T) {
+	// Simulate nodes.config_json / WebSocket JSON unmarshaling where hop-interval: 30 becomes float64(30).
+	hy2Node, err := codec.NewNode(map[string]any{
+		"name": "SGP-o1-hy2", "type": "hysteria2", "server": "192.0.2.10", "port": float64(64442),
+		"ports": "64442,64450-64499", "hop-interval": float64(30),
+		"password": "secret", "obfs": "salamander", "obfs-password": "pw", "sni": "hy2.example.invalid",
+	}, codec.ClashYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := OpenBatch(context.Background(), []codec.Node{hy2Node}, Mihomo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer batch.Close()
+	if _, err := batch.Dialer(hy2Node.Key); err != nil {
+		t.Fatalf("expected mihomo to initialize hysteria2 with float64 hop-interval, got: %v", err)
+	}
+}

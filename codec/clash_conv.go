@@ -1,9 +1,12 @@
 package codec
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -286,12 +289,17 @@ func sanitizeClashConfig(cfg map[string]any) error {
 	case "http":
 		// HTTP CONNECT proxies cannot relay UDP; strip misleading udp flags.
 		delete(cfg, "udp")
-	case "hysteria2":
+	case "hysteria2", "hy2":
 		for _, field := range []string{"up", "down", "fingerprint"} {
 			if s, ok := cfg[field].(string); ok && strings.TrimSpace(s) == "" {
 				delete(cfg, field)
 			}
 		}
+		// Mihomo's Hysteria2Option decodes hop-interval and ports as strings; its
+		// structure.Decoder formats float64 via %E ("3E+01"), which fails NewUnsignedRange
+		// after a JSON round-trip. Normalize numeric values to plain decimal strings.
+		normalizeClashDecimalString(cfg, "hop-interval")
+		normalizeClashDecimalString(cfg, "ports")
 		obfsRaw, hasObfs := cfg["obfs"]
 		passRaw, hasPass := cfg["obfs-password"]
 		if hasObfs || hasPass {
@@ -318,6 +326,58 @@ func sanitizeClashConfig(cfg map[string]any) error {
 		}
 	}
 	return nil
+}
+
+func normalizeClashDecimalString(cfg map[string]any, key string) {
+	raw, ok := cfg[key]
+	if !ok || raw == nil {
+		return
+	}
+	switch v := raw.(type) {
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			delete(cfg, key)
+		} else {
+			cfg[key] = trimmed
+		}
+	case int:
+		cfg[key] = strconv.Itoa(v)
+	case int64:
+		cfg[key] = strconv.FormatInt(v, 10)
+	case int32:
+		cfg[key] = strconv.FormatInt(int64(v), 10)
+	case uint:
+		cfg[key] = strconv.FormatUint(uint64(v), 10)
+	case uint64:
+		cfg[key] = strconv.FormatUint(v, 10)
+	case uint32:
+		cfg[key] = strconv.FormatUint(uint64(v), 10)
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			delete(cfg, key)
+		} else if math.Trunc(v) == v {
+			cfg[key] = strconv.FormatInt(int64(v), 10)
+		} else {
+			cfg[key] = strconv.FormatFloat(v, 'f', -1, 64)
+		}
+	case float32:
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			delete(cfg, key)
+		} else if math.Trunc(f) == f {
+			cfg[key] = strconv.FormatInt(int64(f), 10)
+		} else {
+			cfg[key] = strconv.FormatFloat(f, 'f', -1, 32)
+		}
+	case json.Number:
+		s := strings.TrimSpace(v.String())
+		if s == "" {
+			delete(cfg, key)
+		} else {
+			cfg[key] = s
+		}
+	}
 }
 
 func applySingBoxTLSToClash(raw any, typeName string, result map[string]any) error {

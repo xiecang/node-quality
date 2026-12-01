@@ -533,4 +533,25 @@ func TestSanitizeHTTPAndHysteria2Fields(t *testing.T) {
 	if _, exists := sbJunk[0]["obfs"]; exists {
 		t.Fatalf("expected non-salamander obfs omitted in sing-box, got %+v", sbJunk[0])
 	}
+
+	// JSON-roundtripped hysteria2 hop-interval/ports (float64) must normalize to plain decimal strings
+	// so Mihomo's structure.decodeString does not format them as scientific notation ("3E+01").
+	hy2Float, err := NewNode(map[string]any{
+		"name": "hy2-hop-float", "type": "hysteria2", "server": "hy2.example.invalid", "port": 64442,
+		"ports": float64(64442), "hop-interval": float64(30), "password": "secret",
+		"obfs": "salamander", "obfs-password": "pw",
+	}, ClashYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clashHop, err := ClashConfig(hy2Float)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clashHop["hop-interval"] != "30" {
+		t.Fatalf("expected hop-interval normalized to string \"30\", got %#v", clashHop["hop-interval"])
+	}
+	if clashHop["ports"] != "64442" {
+		t.Fatalf("expected numeric ports normalized to string \"64442\", got %#v", clashHop["ports"])
+	}
 }
