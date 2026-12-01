@@ -116,6 +116,7 @@ type Batch struct {
 	proxies   []mc.Proxy
 	box       *box.Box
 	endpoints []adapter.Endpoint
+	boxCancel context.CancelFunc
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -160,6 +161,9 @@ func (b *Batch) Close() error {
 	}
 	b.closeOnce.Do(func() {
 		b.closeErr = closeSingBox(b.box, b.endpoints)
+		if b.boxCancel != nil {
+			b.boxCancel()
+		}
 		for i := len(b.proxies) - 1; i >= 0; i-- {
 			if err := b.proxies[i].Close(); err != nil && !errors.Is(err, os.ErrClosed) && !errors.Is(err, net.ErrClosed) {
 				b.closeErr = errors.Join(b.closeErr, err)

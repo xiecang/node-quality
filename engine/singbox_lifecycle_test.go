@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"runtime"
 	"runtime/pprof"
 	"strings"
 	"testing"
@@ -217,5 +218,74 @@ func TestSanitizeEngineErrorRedactsWireGuardSecrets(t *testing.T) {
 		if strings.Contains(inlineSanitized, forbidden) {
 			t.Fatalf("inline secret %q leaked in %q", forbidden, inlineSanitized)
 		}
+	}
+}
+
+func TestCheckSingBoxDoesNotPinParentContext(t *testing.T) {
+	// Reproduce the exact server-side pattern: a long-lived cancelable parent context
+	// (like signal.NotifyContext in Scheduler.Run) calling CheckSingBox repeatedly on a
+	// config containing remote rule_sets and WireGuard endpoints.
+	parentCtx, parentCancel := context.WithCancel(context.Background())
+	defer parentCancel()
+
+	content, err := json.Marshal(map[string]any{
+		"endpoints": []any{map[string]any{
+			"type": "wireguard", "tag": "wg-0", "address": []string{"10.0.0.2/32"},
+			"private_key": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32)),
+			"peers": []any{map[string]any{
+				"address": "192.0.2.1", "port": 51820,
+				"public_key":  base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{2}, 32)),
+				"allowed_ips": []string{"0.0.0.0/0"},
+			}},
+		}},
+		"outbounds": []any{
+			map[string]any{"type": "direct", "tag": "direct"},
+		},
+		"route": map[string]any{
+			"final": "direct",
+			"rule_set": []any{
+				map[string]any{
+					"type": "remote", "tag": "geoip-cn", "format": "binary",
+					"url": "https://example.invalid/geoip-cn.srs",
+				},
+			},
+			"rules": []any{
+				map[string]any{"rule_set": []string{"geoip-cn"}, "outbound": "direct"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Warm up one call so one-time package caches stabilize.
+	if err := CheckSingBox(parentCtx, content); err != nil {
+		t.Fatalf("warm CheckSingBox failed: %v", err)
+	}
+	runtime.GC()
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	const iterations = 40
+	for range iterations {
+		if err := CheckSingBox(parentCtx, content); err != nil {
+			t.Fatalf("CheckSingBox failed: %v", err)
+		}
+	}
+	runtime.GC()
+	runtime.GC()
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+
+	var growth int64
+	if after.HeapAlloc > before.HeapAlloc {
+		growth = int64(after.HeapAlloc - before.HeapAlloc)
+	}
+	// Each leaked sing-box Box with a WireGuard gVisor stack retains ~400-800 KiB.
+	// Across 40 iterations, leaking retains >15 MiB while clean release retains <4 MiB.
+	if growth > 4<<20 {
+		t.Fatalf("CheckSingBox leaked %.2f MiB onto cancelable parent ctx across %d calls (before=%.2f MiB after=%.2f MiB)",
+			float64(growth)/(1<<20), iterations, float64(before.HeapAlloc)/(1<<20), float64(after.HeapAlloc)/(1<<20))
 	}
 }

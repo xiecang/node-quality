@@ -129,9 +129,9 @@ func closeSingBox(instance *box.Box, unstartedEndpoints []adapter.Endpoint) erro
 	return err
 }
 
-func startSingBoxMaps(ctx context.Context, outbounds, rawEndpoints []map[string]any) (*box.Box, []adapter.Endpoint, error) {
+func startSingBoxMaps(ctx context.Context, outbounds, rawEndpoints []map[string]any) (*box.Box, []adapter.Endpoint, context.CancelFunc, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	doc := map[string]any{
 		"outbounds": outbounds,
@@ -144,15 +144,18 @@ func startSingBoxMaps(ctx context.Context, outbounds, rawEndpoints []map[string]
 	}
 	content, err := json.Marshal(doc)
 	if err != nil {
-		return nil, nil, sanitizeEngineError(err)
+		return nil, nil, nil, sanitizeEngineError(err)
 	}
-	boxCtx := include.Context(service.ExtendContext(ctx))
+	boxBaseCtx, cancelBox := context.WithCancel(ctx)
+	boxCtx := include.Context(service.ExtendContext(boxBaseCtx))
 	var options option.Options
 	if err = sj.UnmarshalContext(boxCtx, content, &options); err != nil {
-		return nil, nil, sanitizeEngineError(fmt.Errorf("parse native sing-box config: %w", err))
+		cancelBox()
+		return nil, nil, nil, sanitizeEngineError(fmt.Errorf("parse native sing-box config: %w", err))
 	}
 	if err = validateWireGuardEndpoints(options.Endpoints); err != nil {
-		return nil, nil, sanitizeEngineError(err)
+		cancelBox()
+		return nil, nil, nil, sanitizeEngineError(err)
 	}
 	service.MustRegister[adapter.EndpointManager](boxCtx, nil)
 	instance, err := box.New(box.Options{Context: boxCtx, Options: options})
@@ -162,14 +165,17 @@ func startSingBoxMaps(ctx context.Context, outbounds, rawEndpoints []map[string]
 	}
 	if err != nil {
 		_ = closeSingBox(instance, endpoints)
-		return nil, nil, sanitizeEngineError(fmt.Errorf("construct native sing-box: %w", err))
+		cancelBox()
+		return nil, nil, nil, sanitizeEngineError(fmt.Errorf("construct native sing-box: %w", err))
 	}
 	if err = instance.Start(); err != nil {
 		_ = closeSingBox(instance, endpoints)
-		return nil, nil, sanitizeEngineError(fmt.Errorf("start native sing-box: %w", err))
+		cancelBox()
+		return nil, nil, nil, sanitizeEngineError(fmt.Errorf("start native sing-box: %w", err))
 	}
-	// Once started, instance.Close() owns every endpoint cleanup via sing-box's lifecycle scope.
-	return instance, nil, nil
+	// Once started, instance.Close() owns every endpoint cleanup via sing-box's lifecycle scope;
+	// cancelBox unlinks any child cancelCtx from a long-lived caller ctx upon Batch.Close().
+	return instance, nil, cancelBox, nil
 }
 
 type singBoxEncodedCache struct {
@@ -331,9 +337,15 @@ func (b *Batch) openSingBox(ctx context.Context, nodes []codec.Node) error {
 		}
 	}
 
-	startCached := func(subset []codec.Node) (*box.Box, []adapter.Endpoint, error) {
+	startCached := func(subset []codec.Node) (*box.Box, []adapter.Endpoint, context.CancelFunc, error) {
 		outs, eps := cache.slice(subset)
 		return startSingBoxMaps(ctx, outs, eps)
+	}
+	closeAttempt := func(inst *box.Box, eps []adapter.Endpoint, cancel context.CancelFunc) {
+		_ = closeSingBox(inst, eps)
+		if cancel != nil {
+			cancel()
+		}
 	}
 
 	var closureErr func(string) error
@@ -360,7 +372,7 @@ func (b *Batch) openSingBox(ctx context.Context, nodes []codec.Node) error {
 		return healthy
 	}
 
-	instance, endpoints, err := startCached(usable)
+	instance, endpoints, cancelBox, err := startCached(usable)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -378,8 +390,8 @@ func (b *Batch) openSingBox(ctx context.Context, nodes []codec.Node) error {
 				continue
 			}
 			cl := closureNodes([]codec.Node{byKey[candidate]}, usable)
-			inst, eps, subErr := startCached(cl)
-			_ = closeSingBox(inst, eps)
+			inst, eps, cfn, subErr := startCached(cl)
+			closeAttempt(inst, eps, cfn)
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -393,7 +405,7 @@ func (b *Batch) openSingBox(ctx context.Context, nodes []codec.Node) error {
 			if len(remaining) == 0 {
 				return nil
 			}
-			instance, endpoints, err = startCached(remaining)
+			instance, endpoints, cancelBox, err = startCached(remaining)
 			if err == nil {
 				usable = remaining
 			} else if ctx.Err() != nil {
@@ -411,8 +423,8 @@ func (b *Batch) openSingBox(ctx context.Context, nodes []codec.Node) error {
 				}
 				if !rootFailed {
 					cl := closureNodes(candidates, usable)
-					inst, eps, subErr := startCached(cl)
-					_ = closeSingBox(inst, eps)
+					inst, eps, cfn, subErr := startCached(cl)
+					closeAttempt(inst, eps, cfn)
 					if subErr == nil || ctx.Err() != nil {
 						return
 					}
@@ -422,8 +434,8 @@ func (b *Batch) openSingBox(ctx context.Context, nodes []codec.Node) error {
 					}
 				} else if len(candidates) == 1 {
 					cl := closureNodes(candidates, usable)
-					inst, eps, subErr := startCached(cl)
-					_ = closeSingBox(inst, eps)
+					inst, eps, cfn, subErr := startCached(cl)
+					closeAttempt(inst, eps, cfn)
 					if subErr != nil && ctx.Err() == nil {
 						b.failures[candidates[0].Key] = subErr
 					}
@@ -442,7 +454,7 @@ func (b *Batch) openSingBox(ctx context.Context, nodes []codec.Node) error {
 			if len(healthy) == 0 {
 				return nil
 			}
-			instance, endpoints, err = startCached(healthy)
+			instance, endpoints, cancelBox, err = startCached(healthy)
 			if err != nil {
 				return err
 			}
@@ -452,6 +464,7 @@ func (b *Batch) openSingBox(ctx context.Context, nodes []codec.Node) error {
 
 	b.box = instance
 	b.endpoints = endpoints
+	b.boxCancel = cancelBox
 	for _, n := range usable {
 		outbound, ok := b.box.Outbound().Outbound(n.Key)
 		if !ok {
@@ -523,7 +536,12 @@ func validateNaiveOutbound(opts *option.NaiveOutboundOptions) error {
 
 // CheckSingBox constructs (without starting listeners) a full sing-box configuration to verify schema and rule validity.
 func CheckSingBox(ctx context.Context, content []byte) error {
-	ctx = include.Context(service.ExtendContext(ctx))
+	// Derive a dedicated cancelable context so unstarted sing-box subsystems (such as
+	// route/rule.NewRemoteRuleSet calling context.WithCancel) never remain linked to a
+	// long-lived parent context (e.g. Scheduler.Run) and pin the entire box.Box graph in heap.
+	checkCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ctx = include.Context(service.ExtendContext(checkCtx))
 	var options option.Options
 	if err := sj.UnmarshalContext(ctx, content, &options); err != nil {
 		return sanitizeEngineError(err)
