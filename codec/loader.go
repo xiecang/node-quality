@@ -705,7 +705,7 @@ func (s *sourceSpool) decode(content []byte) (map[string]string, error) {
 			if s.strict {
 				config, err = DecodeURI(line)
 			} else {
-				config, metadata, err = sourceURIConfig(line)
+				config, metadata, err = DecodeSourceURI(line)
 			}
 			if err != nil {
 				if err := s.countEntry(); err != nil {
@@ -1496,7 +1496,11 @@ func sourceURILine(line string) bool {
 	return err == nil && u.Scheme != "" && strings.HasPrefix(line, u.Scheme+"://")
 }
 
-func sourceURIConfig(line string) (map[string]any, bool, error) {
+// DecodeSourceURI decodes a proxy URI for subscription and discovery ingestion,
+// stripping unapplied legacy/Xray client hints (such as REALITY spx, ech, non-empty
+// gRPC authority, and Mihomo-unimplemented XHTTP uplink tuning keys) before running
+// strict DecodeURI validation.
+func DecodeSourceURI(line string) (map[string]any, bool, error) {
 	u, err := url.Parse(line)
 	if err != nil {
 		return nil, false, err
@@ -1514,6 +1518,34 @@ func sourceURIConfig(line string) (map[string]any, bool, error) {
 				}
 				q.Del(key)
 				metadata = true
+			}
+		}
+		if q.Get("type") == "grpc" {
+			if values, ok := q["authority"]; ok && len(values) == 1 && values[0] != "" {
+				q.Del("authority")
+				metadata = true
+			}
+		}
+		if q.Get("type") == "xhttp" {
+			if values, ok := q["extra"]; ok && len(values) == 1 && values[0] != "" {
+				var extra map[string]any
+				if json.Unmarshal([]byte(values[0]), &extra) == nil {
+					strippedExtra := false
+					for _, key := range []string{"scMaxConcurrentPosts", "scMaxBufferedPosts", "scStreamUpServerSecs"} {
+						if _, exists := extra[key]; exists {
+							delete(extra, key)
+							strippedExtra = true
+						}
+					}
+					if strippedExtra {
+						metadata = true
+						if len(extra) == 0 {
+							q.Del("extra")
+						} else if encoded, marshalErr := json.Marshal(extra); marshalErr == nil {
+							q.Set("extra", string(encoded))
+						}
+					}
+				}
 			}
 		}
 	}

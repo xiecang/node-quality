@@ -144,6 +144,8 @@ var xhttpFields = map[string]string{
 	"uplink-http-method":       "uplinkHttpMethod",
 	"session-placement":        "sessionPlacement",
 	"session-key":              "sessionKey",
+	"session-table":            "sessionIDTable",
+	"session-length":           "sessionIDLength",
 	"seq-placement":            "seqPlacement",
 	"seq-key":                  "seqKey",
 	"uplink-data-placement":    "uplinkDataPlacement",
@@ -181,9 +183,6 @@ func encodeXHTTPExtra(opts map[string]any, download bool) (map[string]any, error
 				extra[field] = value
 			}
 		case "headers":
-			if !download {
-				return nil, errors.New("URI cannot preserve XHTTP uplink headers")
-			}
 			extra[field] = value
 		case "reuse-settings":
 			rs, ok := value.(map[string]any)
@@ -348,6 +347,12 @@ func decodeURITransport(q url.Values, c map[string]any) error {
 				return err
 			}
 		}
+		if pad := q.Get("x_padding_bytes"); pad != "" {
+			if existing, ok := opts["x-padding-bytes"]; ok && !emptyScalar(existing) && fmt.Sprint(existing) != pad {
+				return errors.New("conflicting XHTTP x-padding-bytes")
+			}
+			opts["x-padding-bytes"] = pad
+		}
 		c["xhttp-opts"] = opts
 	default:
 		return fmt.Errorf("unsupported URI transport %q", network)
@@ -357,9 +362,11 @@ func decodeURITransport(q url.Values, c map[string]any) error {
 
 var (
 	xhttpReverseFields = invertStringMap(xhttpFields, map[string]string{
-		"noGRPCHeader":     "no-grpc-header",
-		"noGrpcHeader":     "no-grpc-header",
-		"uplinkHTTPMethod": "uplink-http-method",
+		"noGRPCHeader":       "no-grpc-header",
+		"noGrpcHeader":       "no-grpc-header",
+		"uplinkHTTPMethod":   "uplink-http-method",
+		"sessionIDPlacement": "session-placement",
+		"sessionIDKey":       "session-key",
 	})
 	reuseReverseFields = invertStringMap(reuseFields, nil)
 )
@@ -382,11 +389,22 @@ func decodeXHTTPExtra(extra, opts map[string]any, download bool) error {
 			continue
 		}
 		switch key {
-		case "path", "host", "headers":
+		case "path", "host":
 			if !download {
 				return errors.New("unsupported XHTTP extra transport field")
 			}
 			opts[key] = value
+		case "headers":
+			headers, ok := value.(map[string]any)
+			if !ok {
+				return errors.New("invalid XHTTP headers")
+			}
+			for _, hv := range headers {
+				if _, ok := hv.(string); !ok {
+					return errors.New("invalid XHTTP headers")
+				}
+			}
+			opts[key] = headers
 		case "xmux":
 			xmux, ok := value.(map[string]any)
 			if !ok {

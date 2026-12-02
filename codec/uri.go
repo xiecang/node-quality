@@ -107,6 +107,32 @@ func normalizeLegacyURIQuery(u *url.URL) error {
 	if u.Scheme == "hysteria2" && q.Has("security") && q.Get("security") != "tls" {
 		return errors.New("Hysteria2 requires TLS")
 	}
+	if u.Scheme == "anytls" {
+		if sec := q.Get("security"); sec != "" && sec != "tls" {
+			return errors.New("AnyTLS requires TLS")
+		}
+		if netType := q.Get("type"); netType != "" && netType != "tcp" {
+			return errors.New("AnyTLS requires TCP")
+		}
+	}
+	if u.Scheme == "vless" || u.Scheme == "trojan" {
+		if authValues, ok := q["authority"]; ok {
+			if len(authValues) != 1 {
+				return errors.New("repeated URI parameter")
+			}
+			if authValues[0] != "" {
+				return errors.New("unsupported non-empty gRPC authority parameter")
+			}
+		}
+		if padValues, ok := q["x_padding_bytes"]; ok {
+			if len(padValues) != 1 {
+				return errors.New("repeated URI parameter")
+			}
+			if padValues[0] != "" && q.Get("type") != "xhttp" {
+				return errors.New("x_padding_bytes requires xhttp transport")
+			}
+		}
+	}
 	if u.Scheme == "trojan" {
 		if wsValues, ok := q["ws"]; ok {
 			if len(wsValues) != 1 {
@@ -672,7 +698,7 @@ func normalizeURIConfig(u *url.URL, c map[string]any) error {
 			}
 		}
 	}
-	if c["network"] == "xhttp" && q.Get("extra") != "" {
+	if kind != "vless" && kind != "trojan" && c["network"] == "xhttp" && q.Get("extra") != "" {
 		var extra map[string]any
 		if json.Unmarshal([]byte(q.Get("extra")), &extra) != nil {
 			return errors.New("invalid XHTTP extra JSON")

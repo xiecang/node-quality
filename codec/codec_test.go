@@ -1,7 +1,9 @@
 package codec
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -467,6 +469,92 @@ func TestLoadLargeYAMLChunkedPlainScalarBracketsAndQuotes(t *testing.T) {
 	}
 	if flowGot[10].Name != "Bob's Flow Node" {
 		t.Fatalf("unexpected flow apostrophe node name: %q", flowGot[10].Name)
+	}
+}
+
+func TestXHTTPAndRealWorldURIDecoding(t *testing.T) {
+	// 1. VLESS + XHTTP + REALITY with x_padding_bytes matching extra.xPaddingBytes + spx hint.
+	xhttpWithSPX := "vless://d3590c89-4b84-403c-ac19-d988a4f1fd2e@c.example.invalid:30003?encryption=none&extra=%7B%22scMaxEachPostBytes%22%3A%221000000%22%2C%22scMinPostsIntervalMs%22%3A%2230%22%2C%22xPaddingBytes%22%3A%22100-1000%22%7D&fp=chrome&host=&mode=auto&path=%2F&pbk=0ePdXIJvF6uy0-ZcJ9gGGE8eJ_ivTzfFHeuT7Jkd-WY&security=reality&sid=de02&sni=www.mysql.com&spx=%2FOeLdYJkIiKjVFze&type=xhttp&x_padding_bytes=100-1000#wu-8f49uvltta"
+	// Strict DecodeURI must still reject unapplied spx.
+	if _, err := DecodeURI(xhttpWithSPX); err == nil {
+		t.Fatal("expected strict DecodeURI to reject spx")
+	}
+	// DecodeSourceURI strips spx and accepts matching x_padding_bytes cleanly.
+	cfg, stripped, err := DecodeSourceURI(xhttpWithSPX)
+	if err != nil || !stripped {
+		t.Fatalf("DecodeSourceURI(xhttp+spx) failed: stripped=%v err=%v", stripped, err)
+	}
+	opts, _ := cfg["xhttp-opts"].(map[string]any)
+	if opts["x-padding-bytes"] != "100-1000" || opts["sc-max-each-post-bytes"] != "1000000" || opts["sc-min-posts-interval-ms"] != "30" || opts["mode"] != "auto" {
+		t.Fatalf("unexpected xhttp-opts: %+v", opts)
+	}
+
+	// Conflicting x_padding_bytes vs extra.xPaddingBytes must be rejected.
+	conflictURI := "vless://d3590c89-4b84-403c-ac19-d988a4f1fd2e@c.example.invalid:30003?encryption=none&extra=%7B%22xPaddingBytes%22%3A%22100-200%22%7D&security=tls&sni=example.invalid&type=xhttp&x_padding_bytes=300-400#conflict"
+	if _, err := DecodeURI(conflictURI); err == nil {
+		t.Fatal("expected conflicting x_padding_bytes and extra.xPaddingBytes to fail")
+	}
+	// x_padding_bytes on non-xhttp transport must be rejected.
+	if _, err := DecodeURI("vless://d3590c89-4b84-403c-ac19-d988a4f1fd2e@c.example.invalid:443?security=tls&type=ws&x_padding_bytes=100-1000#bad"); err == nil {
+		t.Fatal("expected x_padding_bytes on ws transport to fail")
+	}
+
+	// 2. XHTTP uplink extra.headers round-trips losslessly via URI encode/decode.
+	headersURI := "vless://3536e1fa-0850-44d1-b123-925ce12476cf@xhttp.example.invalid:443?encryption=none&security=tls&sni=xhttp.example.invalid&alpn=h2&type=xhttp&path=%2Fkavir&mode=stream-one&extra=%7B%22noGRPCHeader%22%3Atrue%2C%22xmux%22%3A%7B%22maxConcurrency%22%3A%226%22%2C%22hKeepAlivePeriod%22%3A12%7D%2C%22headers%22%3A%7B%22User-Agent%22%3A%22DemoUA%22%7D%7D#xhttp-hdr"
+	hdrCfg, err := DecodeURI(headersURI)
+	if err != nil {
+		t.Fatalf("DecodeURI(xhttp headers) failed: %v", err)
+	}
+	hdrNode, err := NewNode(hdrCfg, ClashYAML)
+	if err != nil {
+		t.Fatalf("NewNode(xhttp headers) failed: %v", err)
+	}
+	reEncoded, err := Encode([]Node{hdrNode}, URI)
+	if err != nil {
+		t.Fatalf("Encode(xhttp headers) failed: %v", err)
+	}
+	reDecoded, err := Decode(reEncoded)
+	if err != nil || len(reDecoded.Nodes) != 1 {
+		t.Fatalf("xhttp headers URI roundtrip decode failed: err=%v nodes=%+v", err, reDecoded.Nodes)
+	}
+	wantOpts, _ := json.Marshal(hdrNode.Config["xhttp-opts"])
+	gotOpts, _ := json.Marshal(reDecoded.Nodes[0].Config["xhttp-opts"])
+	if !bytes.Equal(wantOpts, gotOpts) {
+		t.Fatalf("xhttp headers URI roundtrip mismatch: got=%s want=%s", gotOpts, wantOpts)
+	}
+
+	// 3. Xray-only XHTTP client hints (scMaxConcurrentPosts) rejected in strict DecodeURI, stripped in DecodeSourceURI.
+	xrayHintURI := "vless://fbd1bcab-3480-4344-b3da-ae42d728ef51@xhttp2.example.invalid:443?encryption=none&security=tls&sni=xhttp2.example.invalid&type=xhttp&path=%2F&mode=auto&extra=%7B%22scMaxEachPostBytes%22%3A1000000%2C%22scMaxConcurrentPosts%22%3A100%2C%22scMinPostsIntervalMs%22%3A30%2C%22xPaddingBytes%22%3A%22100-1000%22%2C%22noGRPCHeader%22%3Afalse%7D#xhttp-hint"
+	if _, err := DecodeURI(xrayHintURI); err == nil {
+		t.Fatal("expected strict DecodeURI to reject scMaxConcurrentPosts")
+	}
+	if cfg, stripped, err := DecodeSourceURI(xrayHintURI); err != nil || !stripped {
+		t.Fatalf("DecodeSourceURI(scMaxConcurrentPosts) failed: stripped=%v err=%v cfg=%+v", stripped, err, cfg)
+	}
+
+	// 4. AnyTLS default security=tls&type=tcp accepted; invalid values rejected.
+	anytlsCfg, err := DecodeURI("anytls://secret123@anytls.example.invalid:443?security=tls&sni=docs.microsoft.com&fp=chrome&type=tcp#anytls-default")
+	if err != nil || anytlsCfg["type"] != "anytls" || anytlsCfg["sni"] != "docs.microsoft.com" {
+		t.Fatalf("DecodeURI(anytls default security/type) failed: cfg=%+v err=%v", anytlsCfg, err)
+	}
+	if _, err := DecodeURI("anytls://secret123@anytls.example.invalid:443?security=none#bad-sec"); err == nil {
+		t.Fatal("expected anytls security=none to fail")
+	}
+	if _, err := DecodeURI("anytls://secret123@anytls.example.invalid:443?type=ws#bad-type"); err == nil {
+		t.Fatal("expected anytls type=ws to fail")
+	}
+
+	// 5. gRPC empty authority= accepted strictly; non-empty authority rejected strictly and stripped in DecodeSourceURI.
+	grpcEmptyAuth := "vless://5e243126-4a2a-84b6-782a-73b14797fb5f@grpc.example.invalid:8443?encryption=none&security=reality&sni=download.nvidia.com&fp=chrome&pbk=D2SXHZRRYM0WcFChGWd57XB-U73aIsGfMpe2-Gq5XSs&type=grpc&authority=&serviceName=TunService#grpc-empty-auth"
+	if _, err := DecodeURI(grpcEmptyAuth); err != nil {
+		t.Fatalf("DecodeURI(grpc empty authority) failed: %v", err)
+	}
+	grpcNonEmptyAuth := "vless://5e243126-4a2a-84b6-782a-73b14797fb5f@grpc.example.invalid:8443?encryption=none&security=tls&sni=grpc.example.invalid&type=grpc&authority=custom.auth&serviceName=TunService#grpc-auth"
+	if _, err := DecodeURI(grpcNonEmptyAuth); err == nil {
+		t.Fatal("expected strict DecodeURI to reject non-empty gRPC authority")
+	}
+	if _, stripped, err := DecodeSourceURI(grpcNonEmptyAuth); err != nil || !stripped {
+		t.Fatalf("DecodeSourceURI(grpc non-empty authority) failed: stripped=%v err=%v", stripped, err)
 	}
 }
 

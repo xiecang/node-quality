@@ -241,4 +241,12 @@ func TestOrderedSourceRequestsProxiesAndProviderIsolation(t *testing.T) {
 	if err != nil || !bytes.Equal(aJSON, bJSON) || len(hintSum.Diagnostics) != 1 || hintSum.Diagnostics[0].Code != "legacy_uri_metadata" {
 		t.Fatalf("legacy URI hint mismatch: err=%v sum=%+v", err, hintSum)
 	}
+
+	// VLESS + XHTTP + REALITY with spx hint + x_padding_bytes query param.
+	const xhttpSourceURI = "vless://d3590c89-4b84-403c-ac19-d988a4f1fd2e@example.invalid:30003?encryption=none&extra=%7B%22scMaxEachPostBytes%22%3A%221000000%22%2C%22scMinPostsIntervalMs%22%3A%2230%22%2C%22xPaddingBytes%22%3A%22100-1000%22%7D&fp=chrome&host=&mode=auto&path=%2F&pbk=0ePdXIJvF6uy0-ZcJ9gGGE8eJ_ivTzfFHeuT7Jkd-WY&security=reality&sid=de02&sni=www.mysql.com&spx=%2FOeLdYJkIiKjVFze&type=xhttp&x_padding_bytes=100-1000#xhttp-fixture"
+	var xhttpLoaded []codec.Node
+	xhttpSum, err := codec.LoadSourceDetailed(context.Background(), "inline:"+xhttpSourceURI, nil, func(n []codec.Node) error { xhttpLoaded = append(xhttpLoaded, n...); return nil })
+	if err != nil || xhttpSum.Supported != 1 || len(xhttpLoaded) != 1 || xhttpLoaded[0].Network() != "xhttp" {
+		t.Fatalf("xhttp source URI load failed: err=%v sum=%+v nodes=%+v", err, xhttpSum, xhttpLoaded)
+	}
 }
