@@ -19,7 +19,10 @@ import (
 // Budget enforces a shared bandwidth rate and active download concurrency across evaluations.
 type Budget struct {
 	limiter        *rate.Limiter
-	bandwidth      chan struct{}
+	slotMu         sync.Mutex
+	slotActive     int
+	slotLimit      int
+	slotWaiters    []chan struct{}
 	waitGate       chan struct{}
 	mu             sync.Mutex
 	credit         int
@@ -37,13 +40,36 @@ type BudgetStats struct {
 }
 
 func (b *Budget) Stats() BudgetStats {
+	b.slotMu.Lock()
+	active, limit := b.slotActive, b.slotLimit
+	b.slotMu.Unlock()
 	return BudgetStats{
 		DownloadedBytes: b.downloaded.Load(),
 		QueueWait:       time.Duration(b.queueWait.Load()),
-		ActiveNodes:     len(b.bandwidth),
-		NodeConcurrency: cap(b.bandwidth),
+		ActiveNodes:     active,
+		// Keep NodeConcurrency >= ActiveNodes while excess in-flight downloads drain
+		// after a dynamic SetNodeConcurrency reduction.
+		NodeConcurrency: max(limit, active),
 		BytesPerSecond:  b.bytesPerSecond,
 	}
+}
+
+// TargetNodeConcurrency returns the currently configured download concurrency target.
+func (b *Budget) TargetNodeConcurrency() int {
+	b.slotMu.Lock()
+	defer b.slotMu.Unlock()
+	return b.slotLimit
+}
+
+// SetNodeConcurrency dynamically updates the download concurrency target (clamped to 1..128)
+// and wakes any queued downloads that now fit within the new limit.
+func (b *Budget) SetNodeConcurrency(nodes int) int {
+	clamped := min(128, max(1, nodes))
+	b.slotMu.Lock()
+	b.slotLimit = clamped
+	b.grantSlotWaitersLocked()
+	b.slotMu.Unlock()
+	return clamped
 }
 
 // NewBudget creates a shared download budget. An optional positive nodeConcurrency (1..128)
@@ -65,7 +91,7 @@ func NewBudgetWithConcurrency(bytesPerSecond int64, nodes int) (*Budget, error) 
 
 func newBudget(bytesPerSecond int64, nodes int) *Budget {
 	b := &Budget{
-		bandwidth:      make(chan struct{}, nodes),
+		slotLimit:      nodes,
 		waitGate:       make(chan struct{}, 1),
 		bytesPerSecond: bytesPerSecond,
 	}
@@ -74,6 +100,77 @@ func newBudget(bytesPerSecond int64, nodes int) *Budget {
 		b.limiter = rate.NewLimiter(rate.Limit(bytesPerSecond), int(burst))
 	}
 	return b
+}
+
+func (b *Budget) acquireSlot(ctx context.Context) (int, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	b.slotMu.Lock()
+	if b.slotActive < b.slotLimit && len(b.slotWaiters) == 0 {
+		b.slotActive++
+		limit := b.slotLimit
+		b.slotMu.Unlock()
+		return limit, false, nil
+	}
+	wait := make(chan struct{})
+	b.slotWaiters = append(b.slotWaiters, wait)
+	b.slotMu.Unlock()
+
+	select {
+	case <-wait:
+		b.slotMu.Lock()
+		limit := max(b.slotLimit, b.slotActive)
+		b.slotMu.Unlock()
+		return limit, true, nil
+	case <-ctx.Done():
+		b.slotMu.Lock()
+		removed := false
+		for i, ch := range b.slotWaiters {
+			if ch == wait {
+				copy(b.slotWaiters[i:], b.slotWaiters[i+1:])
+				b.slotWaiters[len(b.slotWaiters)-1] = nil
+				b.slotWaiters = b.slotWaiters[:len(b.slotWaiters)-1]
+				if len(b.slotWaiters) == 0 {
+					b.slotWaiters = nil
+				}
+				removed = true
+				break
+			}
+		}
+		if !removed {
+			// Raced with a direct slot handoff; release the granted slot immediately.
+			b.releaseSlotLocked()
+		}
+		b.slotMu.Unlock()
+		return 0, true, ctx.Err()
+	}
+}
+
+func (b *Budget) releaseSlot() {
+	b.slotMu.Lock()
+	b.releaseSlotLocked()
+	b.slotMu.Unlock()
+}
+
+func (b *Budget) releaseSlotLocked() {
+	if b.slotActive > 0 {
+		b.slotActive--
+	}
+	b.grantSlotWaitersLocked()
+}
+
+func (b *Budget) grantSlotWaitersLocked() {
+	for b.slotActive < b.slotLimit && len(b.slotWaiters) > 0 {
+		ch := b.slotWaiters[0]
+		b.slotWaiters[0] = nil
+		b.slotWaiters = b.slotWaiters[1:]
+		b.slotActive++
+		close(ch)
+	}
+	if len(b.slotWaiters) == 0 {
+		b.slotWaiters = nil
+	}
 }
 
 var downloadBufPool = sync.Pool{
@@ -243,20 +340,25 @@ func measureDownload(ctx context.Context, client *http.Client, plan Plan, budget
 		return Metrics{}, errors.New("missing shared worker bandwidth budget")
 	}
 	queuedAt := time.Now()
-	select {
-	case budget.bandwidth <- struct{}{}:
-		defer func() { <-budget.bandwidth }()
-	case <-ctx.Done():
-		budget.queueWait.Add(int64(time.Since(queuedAt)))
-		return Metrics{}, ctx.Err()
+	slotLimit, waited, err := budget.acquireSlot(ctx)
+	if err != nil {
+		if waited {
+			budget.queueWait.Add(int64(time.Since(queuedAt)))
+		}
+		return Metrics{}, err
 	}
+	defer budget.releaseSlot()
 	started := time.Now()
-	budget.queueWait.Add(int64(started.Sub(queuedAt)))
+	var queueWait time.Duration
+	if waited {
+		queueWait = started.Sub(queuedAt)
+		budget.queueWait.Add(int64(queueWait))
+	}
 	sampleCtx, cancel := context.WithTimeout(ctx, plan.SampleWindow)
 	defer cancel()
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	metrics := Metrics{BandwidthQueueWait: started.Sub(queuedAt), DownloadNodeConcurrency: cap(budget.bandwidth)}
+	metrics := Metrics{BandwidthQueueWait: queueWait, DownloadNodeConcurrency: slotLimit}
 	var criticalFailures []error
 	var transientFailures []error
 	var headers []time.Duration

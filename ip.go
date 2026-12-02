@@ -227,8 +227,8 @@ func queryIP(ctx context.Context, client *http.Client, plan Plan) []IPResult {
 	}
 
 	var directClient *http.Client
-	cleanupDirect := func() {}
 	if needDirect {
+		var cleanupDirect func()
 		directClient, cleanupDirect = directIPClient(plan)
 		defer cleanupDirect()
 	}
@@ -252,11 +252,9 @@ func queryIP(ctx context.Context, client *http.Client, plan Plan) []IPResult {
 		}
 		var wg sync.WaitGroup
 		for _, job := range jobs {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				runOne(job)
-			}()
+			})
 		}
 		wg.Wait()
 	}

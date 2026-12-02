@@ -140,7 +140,7 @@ func measureStream(parent context.Context, dial engine.DialContext, plan Plan, p
 		}
 		scanner := bufio.NewScanner(response.Body)
 		scanner.Buffer(make([]byte, 1024), 4096)
-		next = func(ctx context.Context) (streamFrame, error) {
+		next = func(_ context.Context) (streamFrame, error) {
 			for scanner.Scan() {
 				line := scanner.Text()
 				if strings.HasPrefix(line, "data: ") {
