@@ -64,6 +64,39 @@ func probeClient(dial engine.DialContext, plan Plan, h2 bool) (*http.Client, *ht
 	}, transport
 }
 
+const maxExternalDownloadRedirects = 5
+
+func downloadClient(dial engine.DialContext, plan Plan) (*http.Client, *http.Transport) {
+	client, transport := probeClient(dial, plan, false)
+	if plan.DownloadConcurrency > transport.MaxIdleConnsPerHost {
+		transport.MaxIdleConnsPerHost = plan.DownloadConcurrency
+	}
+	if strings.TrimSpace(plan.DownloadURL) == "" {
+		return client, transport
+	}
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= maxExternalDownloadRedirects {
+			return fmt.Errorf("%w: exceeded %d hops", errDownloadRedirect, maxExternalDownloadRedirects)
+		}
+		if len(via) > 0 {
+			initial := via[0]
+			if strings.EqualFold(initial.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("%w: downgraded from HTTPS", errDownloadRedirect)
+			}
+			req.Header.Del("Authorization")
+			req.Header.Del("Cookie")
+			if ae := initial.Header.Get("Accept-Encoding"); ae != "" {
+				req.Header.Set("Accept-Encoding", ae)
+			}
+			if rng := initial.Header.Get("Range"); rng != "" {
+				req.Header.Set("Range", rng)
+			}
+		}
+		return nil
+	}
+	return client, transport
+}
+
 type batchControl struct {
 	mu        sync.Mutex
 	inflight  chan struct{}
@@ -329,6 +362,9 @@ func evaluateNodeWithControl(ctx context.Context, node codec.Node, dial engine.D
 			}
 			wg.Wait()
 		}
+		if len(effectiveIPChecks(plan)) > 0 {
+			report.IP = queryIP(ctx, client, plan)
+		}
 		if plan.ServiceCacheTTL > 0 {
 			report.FreshUntil = now.Add(plan.ServiceCacheTTL)
 			for _, name := range names {
@@ -460,7 +496,13 @@ func evaluateNodeWithControl(ctx context.Context, node codec.Node, dial engine.D
 		download = reusedReport.Metrics
 		measured = reusedReport.GeneralMeasuredAt
 	} else {
-		download, err = measureDownload(ctx, client, plan, budget)
+		dlClient := client
+		if strings.TrimSpace(plan.DownloadURL) != "" {
+			var dlTransport *http.Transport
+			dlClient, dlTransport = downloadClient(dial, plan)
+			defer dlTransport.CloseIdleConnections()
+		}
+		download, err = measureDownload(ctx, dlClient, plan, budget)
 		measured = time.Now()
 	}
 	report.GeneralReused = downloadReused
@@ -480,16 +522,27 @@ func evaluateNodeWithControl(ctx context.Context, node codec.Node, dial engine.D
 	if err != nil {
 		report.FailureOrigin, report.FailureCode = failureOrigin(err, ctx)
 		if report.FailureCode == "" {
-			if errors.Is(err, errInvalidProbeSignature) {
+			switch {
+			case errors.Is(err, errInvalidProbeSignature):
 				report.FailureCode = "invalid_probe_signature"
-			} else {
+			case errors.Is(err, errInvalidDownloadEncoding):
+				report.FailureCode = "invalid_download_encoding"
+			case errors.Is(err, errInvalidDownloadContent):
+				report.FailureCode = "invalid_download_content"
+			case errors.Is(err, errDownloadRedirect):
+				report.FailureCode = "download_redirect_failed"
+			default:
 				report.FailureCode = "download_incomplete"
 			}
 		}
-		var probeErr *probeHTTPError
-		if errors.As(err, &probeErr) {
+		if probeErr, ok := errors.AsType[*probeHTTPError](err); ok {
 			report.FailureOrigin = FailureOriginProbe
 			report.FailureCode = fmt.Sprintf("probe_http_%d", probeErr.status)
+		} else if extErr, ok := errors.AsType[*externalDownloadHTTPError](err); ok {
+			report.FailureCode = fmt.Sprintf("download_http_%d", extErr.status)
+			if extErr.isProbeOrigin() {
+				report.FailureOrigin = FailureOriginProbe
+			}
 		}
 		if report.FailureOrigin != FailureOriginNode && ctx.Err() == nil && (!control || !recheckControl(ctx)) {
 			report.FailureOrigin = FailureOriginProbe

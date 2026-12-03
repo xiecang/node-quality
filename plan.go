@@ -69,6 +69,7 @@ type Plan struct {
 	Core                engine.Core                                               `json:"core" yaml:"core"`
 	Profile             Profile                                                   `json:"profile" yaml:"profile"`
 	ProbeURL            string                                                    `json:"probe_url" yaml:"probe_url"`
+	DownloadURL         string                                                    `json:"download_url,omitempty" yaml:"download_url,omitempty"`
 	ProbeToken          string                                                    `json:"-" yaml:"probe_token"`
 	DownloadBytes       int64                                                     `json:"download_bytes" yaml:"download_bytes"`
 	DownloadConcurrency int                                                       `json:"download_concurrency" yaml:"download_concurrency"`
@@ -143,7 +144,7 @@ func ValidatePlan(plan Plan) error {
 		return errors.New("invalid service cache TTL")
 	}
 	if plan.Profile == ProfileServices {
-		return nil
+		return validateIPChecks(plan)
 	}
 	address, err := url.Parse(plan.ProbeURL)
 	if err != nil || address.Host == "" || (address.Scheme != "https" && address.Scheme != "http") {
@@ -154,6 +155,13 @@ func ValidatePlan(plan Plan) error {
 	}
 	if err := validateIPChecks(plan); err != nil {
 		return err
+	}
+	if raw := strings.TrimSpace(plan.DownloadURL); raw != "" {
+		sample := strings.ReplaceAll(raw, "{bytes}", "1024")
+		dlAddr, err := url.Parse(sample)
+		if err != nil || dlAddr.Host == "" || (dlAddr.Scheme != "https" && dlAddr.Scheme != "http") {
+			return errors.New("valid download_url required")
+		}
 	}
 	if plan.DownloadBytes <= 0 || plan.DownloadBytes > 256<<20 || plan.DownloadConcurrency < 1 || plan.DownloadConcurrency > 32 || plan.SampleWindow <= 0 || plan.SampleWindow > time.Minute {
 		return errors.New("invalid download limits")
@@ -335,6 +343,7 @@ func PlanRevision(p Plan) string {
 		Core                                       engine.Core
 		Profile                                    Profile
 		ProbeURL                                   string
+		DownloadURL                                string `json:",omitempty"`
 		DownloadBytes                              int64
 		DownloadConcurrency                        int
 		SampleWindow, ProbeTimeout, StreamDuration time.Duration
@@ -343,6 +352,7 @@ func PlanRevision(p Plan) string {
 		p.Core,
 		p.Profile,
 		p.ProbeURL,
+		strings.TrimSpace(p.DownloadURL),
 		p.DownloadBytes,
 		p.DownloadConcurrency,
 		p.SampleWindow,

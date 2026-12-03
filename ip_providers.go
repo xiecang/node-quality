@@ -77,7 +77,7 @@ var ipProviderRegistry = map[IPProviderKind]ipProviderSpec{
 	},
 	IPProviderProxyCheck: {
 		Kind:               IPProviderProxyCheck,
-		Version:            "v2",
+		Version:            "v3",
 		DefaultURL:         "https://proxycheck.io/v2/{ip}?vpn=1&asn=1&risk=1",
 		DirectDefaultURL:   "https://proxycheck.io/v2/{ip}?vpn=1&asn=1&risk=1",
 		ForceDirectWithKey: true,
@@ -624,6 +624,10 @@ func parseProxyCheckIP(body []byte, reqCtx ipRequestContext) (ipParsedSignal, IP
 			rep = min(rep, 5)
 		case IPNetworkAbuser:
 			rep = min(rep, 15)
+		case IPNetworkProxy, IPNetworkVPN:
+			rep = min(rep, 35)
+		case IPNetworkHosting:
+			rep = min(rep, 60)
 		}
 		if isProxy {
 			rep = min(rep, 35)
@@ -632,7 +636,14 @@ func parseProxyCheckIP(body []byte, reqCtx ipRequestContext) (ipParsedSignal, IP
 		if sig.RiskScore == nil {
 			sig.RiskScore = floatPtr(clampScore(100 - rep))
 		}
-		sig.Confidence = 0.75
+		// proxycheck labels most unlisted ASNs (both residential ISPs and transit hosts)
+		// as "Business" with risk=0; keep high confidence for threat/hosting/residential
+		// signals and lower confidence for benign unlisted business/unknown negatives.
+		conf := 0.75
+		if !isProxy && (netType == IPNetworkBusiness || netType == IPNetworkUnknown) && (!entry.Risk.Valid || entry.Risk.Value <= 10) {
+			conf = 0.35
+		}
+		sig.Confidence = conf
 	}
 	return sig, IPFailureNone
 }

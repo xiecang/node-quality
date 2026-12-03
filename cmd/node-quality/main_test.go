@@ -204,3 +204,103 @@ func TestCLIConvertBase64OutputHideUAAndTolerate(t *testing.T) {
 		t.Fatalf("expected base64-encoded URI output, got %q", string(b64Out))
 	}
 }
+
+func TestCLIEvaluateTableAndIPChecksFlag(t *testing.T) {
+	probeSrv := httptest.NewServer(probe.Handler(probe.Options{FrameInterval: 10}))
+	defer probeSrv.Close()
+
+	srcFile := t.TempDir() + "/nodes.yaml"
+	if err := os.WriteFile(srcFile, []byte("proxies:\n- {name: JP-Direct-01, type: direct}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// -table and -jsonl are mutually exclusive.
+	if _, err := captureRunStdout(t, []string{
+		"node-quality", "evaluate", "-source", srcFile, "-probe-url", probeSrv.URL, "-profile", "availability", "-table", "-jsonl",
+	}); err == nil {
+		t.Fatal("expected -table and -jsonl together to fail")
+	}
+
+	// -table renders aligned human-readable output with node name and summary.
+	out, err := captureRunStdout(t, []string{
+		"node-quality", "evaluate", "-source", srcFile, "-probe-url", probeSrv.URL, "-profile", "availability", "-table",
+	})
+	if err != nil {
+		t.Fatalf("evaluate -table failed: %v", err)
+	}
+	text := string(out)
+	if !strings.Contains(text, "NODE") || !strings.Contains(text, "JP-Direct-01") || !strings.Contains(text, "summary: 1 nodes (1 pass)") {
+		t.Fatalf("unexpected -table output:\n%s", text)
+	}
+
+	// Verify -ip-checks flag parser.
+	builtin, err := parseIPChecksFlag("builtin")
+	if err != nil || len(builtin) != len(nq.BuiltinIPChecks()) {
+		t.Fatalf("unexpected builtin ip-checks: %+v err=%v", builtin, err)
+	}
+	custom, err := parseIPChecksFlag("ippure,ip-api")
+	if err != nil || len(custom) != 2 || custom["ippure"].Kind != nq.IPProviderIPPure || custom["ip-api"].Kind != nq.IPProviderIPAPI {
+		t.Fatalf("unexpected custom ip-checks: %+v err=%v", custom, err)
+	}
+	if _, err := parseIPChecksFlag("ippure,proxycheck,ip-api,ipinfo"); err == nil {
+		t.Fatal("expected >3 ip-checks to fail")
+	}
+	if _, err := parseIPChecksFlag("nonexistent"); err == nil {
+		t.Fatal("expected unknown ip-check provider to fail")
+	}
+
+	// Verify writeEvaluateTable formatting across AI + services + IP purity summaries
+	// and sentinel unconfigured IP omission.
+	var buf bytes.Buffer
+	err = writeEvaluateTable(&buf, nq.ProfileAI, []nq.Report{
+		{
+			NodeKey: "key-1",
+			Core:    "sing-box",
+			Profile: nq.ProfileAI,
+			Status:  nq.Pass,
+			Metrics: nq.Metrics{
+				ColdHealthSamples:     1,
+				ColdHealthMedian:      184 * 1e6,
+				ReusedHealthSamples:   4,
+				ReusedHealthMedian:    72 * 1e6,
+				GoodputBytesPerSecond: 25.04 * (1 << 20),
+			},
+			Streams: []nq.StreamResult{
+				{Protocol: nq.StreamProtocolH1, Status: nq.Pass},
+				{Protocol: nq.StreamProtocolH2, Status: nq.Pass},
+				{Protocol: nq.StreamProtocolWebSocket, Status: nq.Pass},
+			},
+			IP: []nq.IPResult{
+				{Provider: "ippure", Status: nq.Pass, Country: "JP", NetworkType: nq.IPNetworkResidential, Native: new(true), Reputation: new(92.0), Confidence: 0.80},
+			},
+		},
+	}, map[string]string{"key-1": "JP-Res-01\tbad\nname"})
+	if err != nil {
+		t.Fatalf("writeEvaluateTable failed: %v", err)
+	}
+	aiText := buf.String()
+	for _, want := range []string{"JP-Res-01 bad name", "25.04 MiB/s", "h1:ok h2:ok ws:ok", "JP residential(native) · 84/100"} {
+		if !strings.Contains(aiText, want) {
+			t.Fatalf("expected %q in AI table output:\n%s", want, aiText)
+		}
+	}
+
+	// Unconfigured IP sentinel from general/ai without -ip-checks must NOT emit empty EXIT IP column.
+	buf.Reset()
+	err = writeEvaluateTable(&buf, nq.ProfileGeneral, []nq.Report{
+		{
+			NodeKey: "key-2",
+			Core:    "mihomo",
+			Profile: nq.ProfileGeneral,
+			Status:  nq.Pass,
+			Metrics: nq.Metrics{ColdHealthSamples: 1, ColdHealthMedian: 100 * 1e6, GoodputBytesPerSecond: 5 * (1 << 20)},
+			IP:      []nq.IPResult{{Provider: "unconfigured", Status: nq.Unknown, FailureCode: nq.IPFailureUnconfigured}},
+		},
+	}, map[string]string{"key-2": "SG-01"})
+	if err != nil {
+		t.Fatalf("writeEvaluateTable general without ip-checks failed: %v", err)
+	}
+	if strings.Contains(buf.String(), "EXIT IP") {
+		t.Fatalf("unexpected EXIT IP column when only unconfigured sentinel is present:\n%s", buf.String())
+	}
+}

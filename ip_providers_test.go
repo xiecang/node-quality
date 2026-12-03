@@ -38,6 +38,27 @@ func TestIPProviderAdaptersParsingAndDegradation(t *testing.T) {
 		if _, code = parseProxyCheckIP(denied, ipRequestContext{ExitIP: "1.1.1.1"}); code != IPFailureRateLimited {
 			t.Fatalf("expected rate_limited, got %s", code)
 		}
+
+		// Benign unlisted Business response drops confidence to 0.35 so it does not overpower ISP/datacenter classifiers.
+		biz := []byte(`{"status":"ok","198.51.100.20":{"asn":"AS64500","provider":"Transit LLC","isocode":"SG","proxy":"no","type":"Business","risk":0}}`)
+		sig, code = parseProxyCheckIP(biz, ipRequestContext{ExitIP: "198.51.100.20"})
+		if code != IPFailureNone || sig.NetworkType != IPNetworkBusiness || sig.Reputation == nil || *sig.Reputation != 100 || sig.Confidence != 0.35 {
+			t.Fatalf("unexpected proxycheck benign business signal: %+v code=%s", sig, code)
+		}
+
+		// Explicit Hosting caps reputation at 60 while keeping high confidence.
+		host := []byte(`{"status":"ok","198.51.100.21":{"asn":"AS64501","provider":"Cloud VPS","isocode":"JP","proxy":"no","type":"Hosting","risk":0}}`)
+		sig, code = parseProxyCheckIP(host, ipRequestContext{ExitIP: "198.51.100.21"})
+		if code != IPFailureNone || sig.NetworkType != IPNetworkHosting || sig.Reputation == nil || *sig.Reputation != 60 || sig.Confidence != 0.75 {
+			t.Fatalf("unexpected proxycheck hosting signal: %+v code=%s", sig, code)
+		}
+
+		// Explicit VPN caps reputation at 35 even if proxy field is omitted/no.
+		vpn := []byte(`{"status":"ok","198.51.100.22":{"asn":"AS64502","provider":"VPN Corp","isocode":"DE","proxy":"no","type":"VPN","risk":20}}`)
+		sig, code = parseProxyCheckIP(vpn, ipRequestContext{ExitIP: "198.51.100.22"})
+		if code != IPFailureNone || sig.NetworkType != IPNetworkVPN || sig.Reputation == nil || *sig.Reputation != 35 || sig.Confidence != 0.75 {
+			t.Fatalf("unexpected proxycheck vpn signal: %+v code=%s", sig, code)
+		}
 	})
 
 	t.Run("ip-api-booleans-and-camelcase", func(t *testing.T) {
@@ -238,5 +259,27 @@ func TestIPCheckValidationGuards(t *testing.T) {
 	}
 	if err := ValidatePlan(p); err != nil {
 		t.Fatalf("valid scamalytics direct check with env var failed validation: %v", err)
+	}
+}
+
+func TestSummarizeIPEdgeGuardsAndCaps(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	future := now.Add(24 * time.Hour)
+
+	// Invalid +Inf confidence must never hijack network type or produce NaN.
+	s := SummarizeIP([]IPResult{
+		{Provider: "bad", Status: Pass, MeasuredAt: now, ExpiresAt: future, NetworkType: IPNetworkTor, Reputation: new(1.0), Confidence: 99},
+		{Provider: "ippure", Status: Pass, MeasuredAt: now, ExpiresAt: future, NetworkType: IPNetworkResidential, Native: new(true), Reputation: new(92.0), Confidence: 0.80},
+	}, now)
+	if s.NetworkType != IPNetworkResidential || s.Tier != IPTierPristine || s.Preference < 80 {
+		t.Fatalf("unexpected summary with out-of-range confidence: %+v", s)
+	}
+
+	// Zero clock allows summarizing fresh reports without ExpiresAt while still enforcing caps.
+	s2 := SummarizeIP([]IPResult{
+		{Provider: "ippure", Status: Pass, NetworkType: IPNetworkHosting, Native: new(false), Reputation: new(95.0), Confidence: 0.80},
+	}, time.Time{})
+	if s2.Preference != 69 || s2.Tier != IPTierClean {
+		t.Fatalf("unexpected broadcast hosting cap summary: %+v", s2)
 	}
 }

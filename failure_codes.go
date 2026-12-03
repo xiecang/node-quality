@@ -12,8 +12,11 @@ import (
 )
 
 var (
-	errNodeAuthRequired      = errors.New("node proxy authentication required")
-	errInvalidProbeSignature = errors.New("invalid probe signature")
+	errNodeAuthRequired        = errors.New("node proxy authentication required")
+	errInvalidProbeSignature   = errors.New("invalid probe signature")
+	errInvalidDownloadEncoding = errors.New("unexpected compressed download response")
+	errInvalidDownloadContent  = errors.New("unexpected non-binary download content type")
+	errDownloadRedirect        = errors.New("external download redirect rejected")
 )
 
 func isNodeAuthError(err error) bool {

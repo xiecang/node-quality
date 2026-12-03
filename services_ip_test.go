@@ -549,4 +549,36 @@ func TestBuiltinUnlockCheckersAndCallerDrivenCaching(t *testing.T) {
 			t.Fatalf("expired evidence with ServiceCacheTTL>0 should re-probe: err=%v hits=%d fresh=%v", err, hits.Load(), reports[0].FreshUntil)
 		}
 	})
+
+	t.Run("services-profile-optional-ip-checks", func(t *testing.T) {
+		var ipHits atomic.Int64
+		ipSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ipHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ip":"203.0.113.10","country_code":"JP","network_type":"residential","native":true,"reputation":92,"confidence":0.8}`))
+		}))
+		defer ipSrv.Close()
+		svcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer svcSrv.Close()
+
+		node, err := codec.NewNode(map[string]any{"name": "direct-svc-ip", "type": "direct"}, codec.ClashYAML)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := DefaultPlan()
+		p.Profile = ProfileServices
+		p.ServiceChecks = map[string]ServiceCheck{"Custom": {Kind: ServiceHTTP, URL: svcSrv.URL}}
+		p.ExitIPURL = ""
+		p.IPChecks = map[string]IPCheck{"custom-ip": {Kind: IPProviderJSON, URL: ipSrv.URL}}
+
+		reports, err := Evaluate(t.Context(), []codec.Node{node}, p, NewBudget(0))
+		if err != nil || len(reports) != 1 {
+			t.Fatalf("Evaluate services+IPChecks failed: err=%v len=%d", err, len(reports))
+		}
+		if ipHits.Load() != 1 || len(reports[0].IP) != 1 || reports[0].IP[0].Status != Pass || reports[0].IP[0].Country != "JP" {
+			t.Fatalf("expected IPChecks to run in ProfileServices: hits=%d ip=%+v", ipHits.Load(), reports[0].IP)
+		}
+	})
 }

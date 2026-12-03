@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -259,6 +260,35 @@ type probeHTTPError struct{ status int }
 
 func (e *probeHTTPError) Error() string { return fmt.Sprintf("probe HTTP status %d", e.status) }
 
+type externalDownloadHTTPError struct{ status int }
+
+func (e *externalDownloadHTTPError) Error() string {
+	return fmt.Sprintf("download HTTP status %d", e.status)
+}
+
+func (e *externalDownloadHTTPError) isProbeOrigin() bool {
+	// 403/429 on an external static host/CDN usually reflects exit-IP rate-limiting
+	// or blocking rather than download-source downtime; treat as non-infrastructure
+	// so callers apply per-node backoff instead of tight-looping retries.
+	return e.status != http.StatusForbidden && e.status != http.StatusTooManyRequests
+}
+
+func isRejectedDownloadContentType(raw string) bool {
+	mediaType := strings.TrimSpace(raw)
+	if mediaType == "" {
+		return false
+	}
+	if before, _, ok := strings.Cut(mediaType, ";"); ok {
+		mediaType = strings.TrimSpace(before)
+	}
+	switch strings.ToLower(mediaType) {
+	case "text/html", "application/xhtml+xml", "text/plain", "application/json", "text/xml", "application/xml":
+		return true
+	default:
+		return false
+	}
+}
+
 func (b *Budget) copyStream(ctx context.Context, source io.Reader, quota int64) (int64, time.Duration, error) {
 	bufPtr := downloadBufPool.Get().(*[]byte)
 	buffer := *bufPtr
@@ -367,12 +397,20 @@ func measureDownload(ctx context.Context, client *http.Client, plan Plan, budget
 		if err == nil {
 			return false
 		}
-		var probeErr *probeHTTPError
-		if errors.As(err, &probeErr) || errors.Is(err, errNodeAuthRequired) || errors.Is(err, errInvalidProbeSignature) {
+		if _, ok := errors.AsType[*probeHTTPError](err); ok {
 			return true
 		}
-		var certErr *tls.CertificateVerificationError
-		if errors.As(err, &certErr) {
+		if _, ok := errors.AsType[*externalDownloadHTTPError](err); ok {
+			return true
+		}
+		if errors.Is(err, errNodeAuthRequired) ||
+			errors.Is(err, errInvalidProbeSignature) ||
+			errors.Is(err, errInvalidDownloadEncoding) ||
+			errors.Is(err, errInvalidDownloadContent) ||
+			errors.Is(err, errDownloadRedirect) {
+			return true
+		}
+		if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
 			return true
 		}
 		origin, _ := failureOrigin(err, ctx)
@@ -385,7 +423,11 @@ func measureDownload(ctx context.Context, client *http.Client, plan Plan, budget
 	if plan.DownloadConcurrency >= 2 {
 		maxStreamAttempts = 2
 	}
-	for i := 0; i < plan.DownloadConcurrency; i++ {
+	externalURL := strings.TrimSpace(plan.DownloadURL)
+	useExternal := externalURL != ""
+	hasBytesTemplate := useExternal && strings.Contains(externalURL, "{bytes}")
+	var nextOffset int64
+	for i := range plan.DownloadConcurrency {
 		quota := plan.DownloadBytes / int64(plan.DownloadConcurrency)
 		if int64(i) < plan.DownloadBytes%int64(plan.DownloadConcurrency) {
 			quota++
@@ -393,9 +435,9 @@ func measureDownload(ctx context.Context, client *http.Client, plan Plan, budget
 		if quota == 0 {
 			continue
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		streamOffset := nextOffset
+		nextOffset += quota
+		wg.Go(func() {
 			var streamBytes int64
 			var streamWait time.Duration
 			var streamErr error
@@ -404,12 +446,31 @@ func measureDownload(ctx context.Context, client *http.Client, plan Plan, budget
 					break
 				}
 				remaining := quota - streamBytes
-				request, reqErr := http.NewRequestWithContext(sampleCtx, http.MethodGet, probeEndpoint(plan.ProbeURL, "download")+"?bytes="+strconv.FormatInt(remaining, 10), nil)
+				var targetURL string
+				if useExternal {
+					if hasBytesTemplate {
+						targetURL = strings.ReplaceAll(externalURL, "{bytes}", strconv.FormatInt(remaining, 10))
+					} else {
+						targetURL = externalURL
+					}
+				} else {
+					targetURL = probeEndpoint(plan.ProbeURL, "download") + "?bytes=" + strconv.FormatInt(remaining, 10)
+				}
+				request, reqErr := http.NewRequestWithContext(sampleCtx, http.MethodGet, targetURL, nil)
 				if reqErr != nil {
 					streamErr = reqErr
 					break
 				}
-				setProbeHeaders(request, plan)
+				if useExternal {
+					request.Header.Set("Accept-Encoding", "identity")
+					if !hasBytesTemplate {
+						start := streamOffset + streamBytes
+						end := streamOffset + quota - 1
+						request.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+					}
+				} else {
+					setProbeHeaders(request, plan)
+				}
 				wasReused := false
 				request = request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { wasReused = info.Reused }}))
 				headerStarted := time.Now()
@@ -420,16 +481,33 @@ func measureDownload(ctx context.Context, client *http.Client, plan Plan, budget
 				responseValid := false
 				err := doErr
 				if err == nil {
-					probeSig := response.Header.Get("X-Node-Quality-Probe") == "2"
-					if response.StatusCode == http.StatusProxyAuthRequired && !probeSig {
-						err = errNodeAuthRequired
-					} else if response.StatusCode != http.StatusOK {
-						err = &probeHTTPError{status: response.StatusCode}
-					} else if !probeSig {
-						err = errInvalidProbeSignature
+					if useExternal {
+						ce := strings.TrimSpace(response.Header.Get("Content-Encoding"))
+						switch {
+						case response.StatusCode == http.StatusProxyAuthRequired:
+							err = errNodeAuthRequired
+						case response.StatusCode != http.StatusOK && response.StatusCode != http.StatusPartialContent:
+							err = &externalDownloadHTTPError{status: response.StatusCode}
+						case ce != "" && !strings.EqualFold(ce, "identity"):
+							err = errInvalidDownloadEncoding
+						case isRejectedDownloadContentType(response.Header.Get("Content-Type")):
+							err = errInvalidDownloadContent
+						default:
+							responseValid = true
+							count, wait, err = budget.copyStream(sampleCtx, response.Body, remaining)
+						}
 					} else {
-						responseValid = true
-						count, wait, err = budget.copyStream(sampleCtx, response.Body, remaining)
+						probeSig := response.Header.Get("X-Node-Quality-Probe") == "2"
+						if response.StatusCode == http.StatusProxyAuthRequired && !probeSig {
+							err = errNodeAuthRequired
+						} else if response.StatusCode != http.StatusOK {
+							err = &probeHTTPError{status: response.StatusCode}
+						} else if !probeSig {
+							err = errInvalidProbeSignature
+						} else {
+							responseValid = true
+							count, wait, err = budget.copyStream(sampleCtx, response.Body, remaining)
+						}
 					}
 					response.Body.Close()
 				}
@@ -459,7 +537,7 @@ func measureDownload(ctx context.Context, client *http.Client, plan Plan, budget
 				transientFailures = append(transientFailures, streamErr)
 			}
 			mu.Unlock()
-		}()
+		})
 	}
 	wg.Wait()
 	if len(criticalFailures) == 0 && len(transientFailures) > 0 && ctx.Err() == nil && plan.DownloadConcurrency >= 2 && streamOK >= (plan.DownloadConcurrency+1)/2 {
