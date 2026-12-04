@@ -1,9 +1,9 @@
 .PHONY: build test vet race fmt-check verify
 
-TAGS = with_quic,with_utls,with_wireguard,with_gvisor,with_clash_api
+TAGS = with_quic,with_utls,with_wireguard,with_gvisor
 
 build:
-	go build -tags '$(TAGS)' -o dist/node-quality ./cmd/node-quality
+	go build -tags '$(TAGS)' -trimpath -ldflags '-s -w' -o dist/node-quality ./cmd/node-quality
 
 fmt-check:
 	@unformatted="$$(gofmt -l .)"; if [ -n "$$unformatted" ]; then echo "gofmt required:"; echo "$$unformatted"; exit 1; fi

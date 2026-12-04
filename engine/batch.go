@@ -4,14 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 
-	mc "github.com/metacubex/mihomo/constant"
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/xiecang/node-quality/v2/codec"
@@ -111,14 +112,14 @@ func Capabilities() BuildInfo {
 
 // Batch owns only a single batch's native outbounds; it never activates TUN or listeners.
 type Batch struct {
-	dialers   map[string]DialContext
-	failures  map[string]error
-	proxies   []mc.Proxy
-	box       *box.Box
-	endpoints []adapter.Endpoint
-	boxCancel context.CancelFunc
-	closeOnce sync.Once
-	closeErr  error
+	dialers       map[string]DialContext
+	failures      map[string]error
+	mihomoClosers []io.Closer
+	box           *box.Box
+	endpoints     []adapter.Endpoint
+	boxCancel     context.CancelFunc
+	closeOnce     sync.Once
+	closeErr      error
 }
 
 func OpenBatch(ctx context.Context, nodes []codec.Node, core Core) (*Batch, error) {
@@ -164,8 +165,8 @@ func (b *Batch) Close() error {
 		if b.boxCancel != nil {
 			b.boxCancel()
 		}
-		for i := len(b.proxies) - 1; i >= 0; i-- {
-			if err := b.proxies[i].Close(); err != nil && !errors.Is(err, os.ErrClosed) && !errors.Is(err, net.ErrClosed) {
+		for _, c := range slices.Backward(b.mihomoClosers) {
+			if err := c.Close(); err != nil && !errors.Is(err, os.ErrClosed) && !errors.Is(err, net.ErrClosed) {
 				b.closeErr = errors.Join(b.closeErr, err)
 			}
 		}

@@ -6,11 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
+	"strconv"
 	"strings"
 
-	"github.com/metacubex/mihomo/common/structure"
-	_ "github.com/metacubex/mihomo/config"
-	"github.com/metacubex/mihomo/dns"
 	"gopkg.in/yaml.v3"
 )
 
@@ -95,7 +96,7 @@ func DecodeUnresolved(content []byte) (DecodeResult, error) {
 					return result, fmt.Errorf("unrecognized node source")
 				}
 			}
-			for _, line := range strings.Split(text, "\n") {
+			for line := range strings.SplitSeq(text, "\n") {
 				line = strings.TrimSpace(line)
 				if line == "" || strings.HasPrefix(line, "#") {
 					continue
@@ -167,21 +168,180 @@ func validateWireGuardDNS(config map[string]any) error {
 	if config["type"] != "wireguard" {
 		return nil
 	}
-	var option struct {
-		RemoteDNS bool     `proxy:"remote-dns-resolve,omitempty"`
-		DNS       []string `proxy:"dns,omitempty"`
-	}
-	decoder := structure.NewDecoder(structure.Option{TagName: "proxy", WeaklyTypedInput: true, KeyReplacer: structure.DefaultKeyReplacer})
-	if err := decoder.Decode(config, &option); err != nil {
+	remoteDNS, err := decodeWeakBoolField(config, "remote-dns-resolve", "remote_dns_resolve")
+	if err != nil {
 		return err
 	}
-	if !option.RemoteDNS || len(option.DNS) == 0 {
+	servers, err := decodeWeakStringSliceField(config, "dns")
+	if err != nil {
+		return err
+	}
+	if !remoteDNS || len(servers) == 0 {
 		return nil
 	}
-	if _, err := dns.ParseNameServer(option.DNS); err != nil {
-		return fmt.Errorf("invalid WireGuard DNS: %w", err)
+	for idx, server := range servers {
+		if err := validateClashNameServer(idx, server); err != nil {
+			return fmt.Errorf("invalid WireGuard DNS: %w", err)
+		}
 	}
 	return nil
+}
+
+// decodeWeakBoolField mirrors Mihomo's structure.Decoder.decodeBool (bool and integer types only).
+func decodeWeakBoolField(config map[string]any, keys ...string) (bool, error) {
+	for _, key := range keys {
+		raw, ok := config[key]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case bool:
+			return v, nil
+		case int:
+			return v != 0, nil
+		case int64:
+			return v != 0, nil
+		case int32:
+			return v != 0, nil
+		case int16:
+			return v != 0, nil
+		case int8:
+			return v != 0, nil
+		case uint:
+			return v != 0, nil
+		case uint64:
+			return v != 0, nil
+		case uint32:
+			return v != 0, nil
+		case uint16:
+			return v != 0, nil
+		case uint8:
+			return v != 0, nil
+		default:
+			return false, fmt.Errorf("'%s' expected type 'bool', got unconvertible type '%T'", key, raw)
+		}
+	}
+	return false, nil
+}
+
+// decodeWeakStringSliceField mirrors Mihomo's structure.Decoder.decodeSlice + decodeString:
+// requires a slice value and rejects non-convertible element types such as bool.
+func decodeWeakStringSliceField(config map[string]any, key string) ([]string, error) {
+	raw, ok := config[key]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+	toString := func(v any) (string, error) {
+		switch s := v.(type) {
+		case nil:
+			return "", nil
+		case string:
+			return s, nil
+		case int:
+			return strconv.Itoa(s), nil
+		case int64:
+			return strconv.FormatInt(s, 10), nil
+		case int32:
+			return strconv.FormatInt(int64(s), 10), nil
+		case uint:
+			return strconv.FormatUint(uint64(s), 10), nil
+		case uint64:
+			return strconv.FormatUint(s, 10), nil
+		case uint32:
+			return strconv.FormatUint(uint64(s), 10), nil
+		case float64:
+			return strconv.FormatFloat(s, 'f', -1, 64), nil
+		default:
+			return "", fmt.Errorf("invalid %s element of type %T", key, v)
+		}
+	}
+	switch v := raw.(type) {
+	case []string:
+		return v, nil
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			s, err := toString(item)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, s)
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("'%s' is not a slice", key)
+	}
+}
+
+// validateClashNameServer mirrors Mihomo's config.parseNameServer validation
+// without pulling in the full mihomo/config dependency graph.
+func validateClashNameServer(idx int, server string) error {
+	normalized := normalizeClashDNSServer(server)
+	u, err := url.Parse(normalized)
+	if err != nil {
+		return fmt.Errorf("DNS NameServer[%d] format error: %s", idx, err.Error())
+	}
+	switch u.Scheme {
+	case "udp", "tcp":
+		_, err = hostWithDefaultPort(u.Host, "53")
+	case "tls", "quic":
+		_, err = hostWithDefaultPort(u.Host, "853")
+	case "http":
+		_, err = hostWithDefaultPort(u.Host, "80")
+	case "https":
+		_, err = hostWithDefaultPort(u.Host, "443")
+	case "system", "dhcp":
+	case "ts", "tailscale":
+		if u.Host == "" {
+			err = errors.New("missing Tailscale proxy name")
+		}
+	case "et", "easytier":
+		if u.Host == "" {
+			err = errors.New("missing EasyTier proxy name")
+		}
+	case "rcode":
+		switch u.Host {
+		case "success", "format_error", "server_failure", "name_error", "not_implemented", "refused":
+		default:
+			err = fmt.Errorf("unsupported RCode type: %s", u.Host)
+		}
+	default:
+		return fmt.Errorf("DNS NameServer[%d] unsupport scheme: %s", idx, u.Scheme)
+	}
+	if err != nil {
+		return fmt.Errorf("DNS NameServer[%d] format error: %s", idx, err.Error())
+	}
+	return nil
+}
+
+func normalizeClashDNSServer(server string) string {
+	if server == "system" {
+		return "system://"
+	}
+	if ip, err := netip.ParseAddr(server); err == nil {
+		if ip.Is4() {
+			return "udp://" + server
+		}
+		return "udp://[" + server + "]"
+	}
+	if strings.Contains(server, "://") {
+		return server
+	}
+	return "udp://" + server
+}
+
+func hostWithDefaultPort(host, defPort string) (string, error) {
+	hostname, port, err := net.SplitHostPort(host)
+	if err != nil {
+		if !strings.Contains(err.Error(), "missing port in address") {
+			return "", err
+		}
+		host = host + ":" + defPort
+		if hostname, port, err = net.SplitHostPort(host); err != nil {
+			return "", err
+		}
+	}
+	return net.JoinHostPort(hostname, port), nil
 }
 
 func emptyScalar(value any) bool {

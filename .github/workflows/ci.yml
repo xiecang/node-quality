@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 env:
-  GO_BUILD_TAGS: with_quic,with_utls,with_wireguard,with_gvisor,with_clash_api
+  GO_BUILD_TAGS: with_quic,with_utls,with_wireguard,with_gvisor
 
 jobs:
   test:

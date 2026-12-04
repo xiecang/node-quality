@@ -427,23 +427,23 @@ type IPResult struct {
 
 type Metrics struct {
 	DownloadNodeConcurrency     int               `json:"download_node_concurrency,omitempty"`
-	BandwidthQueueWait          time.Duration     `json:"bandwidth_queue_wait_ns"`
-	HealthAttempts              int               `json:"health_attempts"`
-	HealthFailures              int               `json:"health_failures"`
-	ColdHealthSamples           int               `json:"cold_health_samples"`
-	ReusedHealthSamples         int               `json:"reused_health_samples"`
-	ColdHealthMedian            time.Duration     `json:"cold_health_median_ns"`
-	ReusedHealthMedian          time.Duration     `json:"reused_health_median_ns"`
-	DownloadHeadersMedian       time.Duration     `json:"download_headers_median_ns"`
-	DownloadHeaderSamples       int               `json:"download_header_samples"`
-	DownloadReusedHeaderSamples int               `json:"download_reused_header_samples"`
-	DownloadEndReason           DownloadEndReason `json:"download_end_reason"`
-	DownloadBytes               int64             `json:"download_bytes"`
-	DownloadDuration            time.Duration     `json:"download_duration_ns"`
-	GoodputBytesPerSecond       float64           `json:"goodput_bytes_per_second"`
-	RateLimitBytesPerSecond     int64             `json:"rate_limit_bytes_per_second"`
-	AggregateLimiterWait        time.Duration     `json:"aggregate_limiter_wait_ns"`
-	RateLimited                 bool              `json:"rate_limited"`
+	BandwidthQueueWait          time.Duration     `json:"bandwidth_queue_wait_ns,omitzero"`
+	HealthAttempts              int               `json:"health_attempts,omitzero"`
+	HealthFailures              int               `json:"health_failures,omitzero"`
+	ColdHealthSamples           int               `json:"cold_health_samples,omitzero"`
+	ReusedHealthSamples         int               `json:"reused_health_samples,omitzero"`
+	ColdHealthMedian            time.Duration     `json:"cold_health_median_ns,omitzero"`
+	ReusedHealthMedian          time.Duration     `json:"reused_health_median_ns,omitzero"`
+	DownloadHeadersMedian       time.Duration     `json:"download_headers_median_ns,omitzero"`
+	DownloadHeaderSamples       int               `json:"download_header_samples,omitzero"`
+	DownloadReusedHeaderSamples int               `json:"download_reused_header_samples,omitzero"`
+	DownloadEndReason           DownloadEndReason `json:"download_end_reason,omitempty"`
+	DownloadBytes               int64             `json:"download_bytes,omitzero"`
+	DownloadDuration            time.Duration     `json:"download_duration_ns,omitzero"`
+	GoodputBytesPerSecond       float64           `json:"goodput_bytes_per_second,omitzero"`
+	RateLimitBytesPerSecond     int64             `json:"rate_limit_bytes_per_second,omitzero"`
+	AggregateLimiterWait        time.Duration     `json:"aggregate_limiter_wait_ns,omitzero"`
+	RateLimited                 bool              `json:"rate_limited,omitzero"`
 }
 
 // Report captures pure measurement evidence for a single evaluated node.
@@ -461,15 +461,15 @@ type Report struct {
 	Status                Status                   `json:"status"`
 	MeasuredAt            time.Time                `json:"measured_at"`
 	CompletedAt           time.Time                `json:"completed_at"`
-	FreshUntil            time.Time                `json:"fresh_until"`
+	FreshUntil            time.Time                `json:"fresh_until,omitzero"`
 	GeneralStatus         Status                   `json:"general_status"`
 	GeneralFailureCode    string                   `json:"general_failure_code,omitempty"`
 	GeneralFailureOrigin  FailureOrigin            `json:"general_failure_origin,omitempty"`
-	GeneralMeasuredAt     time.Time                `json:"general_measured_at"`
+	GeneralMeasuredAt     time.Time                `json:"general_measured_at,omitzero"`
 	FailureCode           string                   `json:"failure_code,omitempty"`
 	FailureOrigin         FailureOrigin            `json:"failure_origin,omitempty"`
 	InfrastructureFailure bool                     `json:"infrastructure_failure,omitempty"`
-	Metrics               Metrics                  `json:"metrics"`
+	Metrics               Metrics                  `json:"metrics,omitzero"`
 	Streams               []StreamResult           `json:"streams,omitempty"`
 	Services              map[string]ServiceResult `json:"services,omitempty"`
 	IP                    []IPResult               `json:"ip,omitempty"`

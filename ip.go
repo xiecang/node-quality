@@ -156,24 +156,47 @@ func probeExitIP(ctx context.Context, client *http.Client, exitURL string, timeo
 	return address.String(), family
 }
 
-func directIPClient(plan Plan) (*http.Client, func()) {
+var sharedDirectIPClients = struct {
+	mu      sync.Mutex
+	clients map[time.Duration]*http.Client
+}{
+	clients: make(map[time.Duration]*http.Client),
+}
+
+func directIPClient(plan Plan) *http.Client {
 	if plan.DirectHTTPClient != nil {
-		return plan.DirectHTTPClient, func() {}
+		return plan.DirectHTTPClient
+	}
+	timeout := plan.ProbeTimeout
+	sharedDirectIPClients.mu.Lock()
+	defer sharedDirectIPClients.mu.Unlock()
+	if client, ok := sharedDirectIPClients.clients[timeout]; ok {
+		return client
+	}
+	if len(sharedDirectIPClients.clients) >= 8 {
+		for k, c := range sharedDirectIPClients.clients {
+			if tr, ok := c.Transport.(*http.Transport); ok {
+				tr.CloseIdleConnections()
+			}
+			delete(sharedDirectIPClients.clients, k)
+			break
+		}
 	}
 	transport := &http.Transport{
-		DialContext:           (&net.Dialer{Timeout: plan.ProbeTimeout, KeepAlive: 15 * time.Second}).DialContext,
+		DialContext:           (&net.Dialer{Timeout: timeout, KeepAlive: 15 * time.Second}).DialContext,
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 		ForceAttemptHTTP2:     true,
-		ResponseHeaderTimeout: plan.ProbeTimeout,
-		TLSHandshakeTimeout:   plan.ProbeTimeout,
-		IdleConnTimeout:       30 * time.Second,
+		ResponseHeaderTimeout: timeout,
+		TLSHandshakeTimeout:   timeout,
+		IdleConnTimeout:       60 * time.Second,
 		MaxIdleConnsPerHost:   4,
 	}
 	client := &http.Client{
 		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return client, transport.CloseIdleConnections
+	sharedDirectIPClients.clients[timeout] = client
+	return client
 }
 
 func queryIP(ctx context.Context, client *http.Client, plan Plan) []IPResult {
@@ -228,9 +251,7 @@ func queryIP(ctx context.Context, client *http.Client, plan Plan) []IPResult {
 
 	var directClient *http.Client
 	if needDirect {
-		var cleanupDirect func()
-		directClient, cleanupDirect = directIPClient(plan)
-		defer cleanupDirect()
+		directClient = directIPClient(plan)
 	}
 
 	runWave := func(jobs []resolvedIPJob) {
@@ -441,10 +462,10 @@ func executeIPJob(ctx context.Context, proxyClient, directClient *http.Client, p
 	}
 	result.Native = sig.Native
 	if sig.RiskScore != nil && *sig.RiskScore >= 0 && *sig.RiskScore <= 100 {
-		result.RiskScore = floatPtr(clampScore(*sig.RiskScore))
+		result.RiskScore = new(clampScore(*sig.RiskScore))
 	}
 	if sig.Reputation != nil && *sig.Reputation >= 0 && *sig.Reputation <= 100 && sig.Confidence >= 0 && sig.Confidence <= 1 {
-		result.Reputation = floatPtr(clampScore(*sig.Reputation))
+		result.Reputation = new(clampScore(*sig.Reputation))
 		result.Confidence = sig.Confidence
 	}
 	result.Status = Pass

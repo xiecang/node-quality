@@ -2,13 +2,14 @@ package nodequality
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptrace"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -97,38 +98,143 @@ func downloadClient(dial engine.DialContext, plan Plan) (*http.Client, *http.Tra
 	return client, transport
 }
 
-type batchControl struct {
-	mu        sync.Mutex
-	inflight  chan struct{}
-	checkedAt time.Time
-	healthy   bool
+const (
+	controlProbeHealthyTTL   = 3 * time.Second
+	controlProbeUnhealthyTTL = time.Second
+	controlProbeRecheckTTL   = time.Second
+	maxControlClients        = 16
+	maxControlCacheEntries   = 64
+)
+
+type controlClientKey struct {
+	tlsConfig *tls.Config
+	timeout   time.Duration
 }
 
-func (c *batchControl) check(ctx context.Context, plan Plan) bool {
+type controlCacheKey struct {
+	probeURL  string
+	tokenHash [sha256.Size]byte
+	tlsConfig *tls.Config
+}
+
+type controlCacheEntry struct {
+	checkedAt time.Time
+	healthy   bool
+	inflight  chan struct{}
+}
+
+var sharedControlProber = struct {
+	clientMu sync.Mutex
+	clients  map[controlClientKey]*http.Client
+
+	cacheMu sync.Mutex
+	entries map[controlCacheKey]*controlCacheEntry
+}{
+	clients: make(map[controlClientKey]*http.Client),
+	entries: make(map[controlCacheKey]*controlCacheEntry),
+}
+
+func sharedControlClient(plan Plan) *http.Client {
+	key := controlClientKey{tlsConfig: plan.ProbeTLSConfig, timeout: plan.ProbeTimeout}
+	sharedControlProber.clientMu.Lock()
+	defer sharedControlProber.clientMu.Unlock()
+	if client, ok := sharedControlProber.clients[key]; ok {
+		return client
+	}
+	if len(sharedControlProber.clients) >= maxControlClients {
+		for k, c := range sharedControlProber.clients {
+			if tr, ok := c.Transport.(*http.Transport); ok {
+				tr.CloseIdleConnections()
+			}
+			delete(sharedControlProber.clients, k)
+			break
+		}
+	}
+	client, tr := probeClient(nil, plan, false)
+	tr.IdleConnTimeout = 60 * time.Second
+	tr.MaxIdleConnsPerHost = 4
+	sharedControlProber.clients[key] = client
+	return client
+}
+
+func controlCacheKeyFor(plan Plan) controlCacheKey {
+	return controlCacheKey{
+		probeURL:  strings.TrimRight(plan.ProbeURL, "/"),
+		tokenHash: sha256.Sum256([]byte(plan.ProbeToken)),
+		tlsConfig: plan.ProbeTLSConfig,
+	}
+}
+
+func probeControlCached(ctx context.Context, plan Plan, maxHealthyAge time.Duration) bool {
+	key := controlCacheKeyFor(plan)
 	for {
-		c.mu.Lock()
-		if !c.checkedAt.IsZero() && time.Since(c.checkedAt) < time.Second {
-			ok := c.healthy
-			c.mu.Unlock()
-			return ok
+		sharedControlProber.cacheMu.Lock()
+		entry := sharedControlProber.entries[key]
+		if entry != nil && !entry.checkedAt.IsZero() {
+			ttl := controlProbeUnhealthyTTL
+			if entry.healthy {
+				ttl = maxHealthyAge
+			}
+			if time.Since(entry.checkedAt) < ttl {
+				ok := entry.healthy
+				sharedControlProber.cacheMu.Unlock()
+				return ok
+			}
 		}
-		if c.inflight == nil {
-			ch := make(chan struct{})
-			c.inflight = ch
-			c.mu.Unlock()
-			ok := probeControl(ctx, plan)
-			c.mu.Lock()
-			c.healthy = ok
-			c.checkedAt = time.Now()
-			c.inflight = nil
-			close(ch)
-			c.mu.Unlock()
-			return ok
+		if entry != nil && entry.inflight != nil {
+			wait := entry.inflight
+			sharedControlProber.cacheMu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return false
+			}
 		}
-		wait := c.inflight
-		c.mu.Unlock()
+		if entry == nil {
+			if len(sharedControlProber.entries) >= maxControlCacheEntries {
+				var oldestKey controlCacheKey
+				var oldestAt time.Time
+				for k, e := range sharedControlProber.entries {
+					if e.inflight != nil {
+						continue
+					}
+					if oldestAt.IsZero() || e.checkedAt.Before(oldestAt) {
+						oldestKey, oldestAt = k, e.checkedAt
+					}
+				}
+				if !oldestAt.IsZero() {
+					delete(sharedControlProber.entries, oldestKey)
+				}
+			}
+			entry = &controlCacheEntry{}
+			sharedControlProber.entries[key] = entry
+		}
+		ch := make(chan struct{})
+		entry.inflight = ch
+		sharedControlProber.cacheMu.Unlock()
+
+		// Decouple the singleflight probe from any single caller's cancellation (it remains
+		// bounded by plan.ProbeTimeout inside probeControl) so a canceled lease never poisons
+		// the process-wide control cache for concurrent waiters, while this caller still honors ctx.
+		probeCtx := context.WithoutCancel(ctx)
+		resultCh := make(chan bool, 1)
+		go func() {
+			ok := false
+			defer func() {
+				sharedControlProber.cacheMu.Lock()
+				entry.healthy = ok
+				entry.checkedAt = time.Now()
+				entry.inflight = nil
+				close(ch)
+				sharedControlProber.cacheMu.Unlock()
+				resultCh <- ok
+			}()
+			ok = probeControl(probeCtx, plan)
+		}()
 		select {
-		case <-wait:
+		case ok := <-resultCh:
+			return ok
 		case <-ctx.Done():
 			return false
 		}
@@ -202,11 +308,10 @@ func Evaluate(ctx context.Context, nodes []codec.Node, plan Plan, budget *Budget
 
 	control := true
 	if plan.Profile != ProfileServices {
-		control = probeControl(ctx, plan)
+		control = probeControlCached(ctx, plan, controlProbeHealthyTTL)
 	}
-	var rechecker batchControl
 	recheckControl := func(c context.Context) bool {
-		return rechecker.check(c, plan)
+		return probeControlCached(c, plan, controlProbeRecheckTTL)
 	}
 
 	concurrency := plan.LivenessConcurrency
@@ -217,10 +322,8 @@ func Evaluate(ctx context.Context, nodes []codec.Node, plan Plan, budget *Budget
 	jobs := make(chan int)
 	reports := make([]Report, len(targets))
 	var wg sync.WaitGroup
-	for i := 0; i < concurrency; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range concurrency {
+		wg.Go(func() {
 			for index := range jobs {
 				node := targets[index]
 				dial, e := batch.Dialer(node.Key)
@@ -234,7 +337,7 @@ func Evaluate(ctx context.Context, nodes []codec.Node, plan Plan, budget *Budget
 				}
 				reports[index] = evaluateNodeWithControl(ctx, node, dial, plan, budget, control, recheckControl)
 			}
-		}()
+		})
 	}
 	for i := range targets {
 		select {
@@ -273,8 +376,7 @@ func newReport(node codec.Node, plan Plan) Report {
 }
 
 func probeControl(ctx context.Context, plan Plan) bool {
-	client, transport := probeClient(nil, plan, false)
-	defer transport.CloseIdleConnections()
+	client := sharedControlClient(plan)
 	ctx, cancel := context.WithTimeout(ctx, plan.ProbeTimeout)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, probeEndpoint(plan.ProbeURL, "health"), nil)
@@ -324,7 +426,7 @@ func evaluateNodeWithControl(ctx context.Context, node codec.Node, dial engine.D
 		for name := range plan.ServiceChecks {
 			names = append(names, name)
 		}
-		sort.Strings(names)
+		slices.Sort(names)
 		type serviceJob struct {
 			name  string
 			check ServiceCheck
@@ -348,17 +450,15 @@ func evaluateNodeWithControl(ctx context.Context, node codec.Node, dial engine.D
 			close(jobs)
 			var mu sync.Mutex
 			var wg sync.WaitGroup
-			for i := 0; i < workers; i++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+			for range workers {
+				wg.Go(func() {
 					for job := range jobs {
 						res := checkOptionalService(ctx, client, job.check, plan.ProbeTimeout)
 						mu.Lock()
 						report.Services[job.name] = res
 						mu.Unlock()
 					}
-				}()
+				})
 			}
 			wg.Wait()
 		}
@@ -646,7 +746,7 @@ func median(values []time.Duration) time.Duration {
 	if len(values) == 0 {
 		return 0
 	}
-	sort.Slice(values, func(i, j int) bool { return values[i] < values[j] })
+	slices.Sort(values)
 	middle := len(values) / 2
 	if len(values)%2 == 1 {
 		return values[middle]

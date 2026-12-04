@@ -19,7 +19,6 @@ builds:
       - with_utls
       - with_wireguard
       - with_gvisor
-      - with_clash_api
     ldflags: -s -w
 
 archives:
