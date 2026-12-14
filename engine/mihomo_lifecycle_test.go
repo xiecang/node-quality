@@ -5,13 +5,25 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/pem"
 	"io"
+	"math/big"
+	"net"
+	"runtime"
 	"runtime/pprof"
 	"strings"
 	"testing"
 	"time"
 
+	mc "github.com/metacubex/mihomo/constant"
+	mlc "github.com/metacubex/mihomo/listener/config"
+	mtuicsrv "github.com/metacubex/mihomo/listener/tuic"
 	"github.com/xiecang/node-quality/v2/codec"
 )
 
@@ -199,5 +211,159 @@ func TestMihomoAcceptsHysteria2JSONFloatHopInterval(t *testing.T) {
 	defer batch.Close()
 	if _, err := batch.Dialer(hy2Node.Key); err != nil {
 		t.Fatalf("expected mihomo to initialize hysteria2 with float64 hop-interval, got: %v", err)
+	}
+}
+
+type noopMihomoTunnel struct {
+	mc.Tunnel
+}
+
+func (noopMihomoTunnel) HandleTCPConn(conn net.Conn, _ *mc.Metadata) {
+	_ = conn.Close()
+}
+
+func testSelfSignedPEM(t *testing.T) (certPEM, keyPEM string) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyBytes := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return string(certBytes), string(keyBytes)
+}
+
+func mihomoTuicClientRoutines(t *testing.T) int {
+	t.Helper()
+	var stacks bytes.Buffer
+	if err := pprof.Lookup("goroutine").WriteTo(&stacks, 2); err != nil {
+		t.Fatal(err)
+	}
+	text := stacks.String()
+	return strings.Count(text, "github.com/metacubex/mihomo/transport/tuic/v5.(*clientImpl).handleMessage") +
+		strings.Count(text, "github.com/metacubex/mihomo/transport/tuic/v4.(*clientImpl).handleMessage") +
+		strings.Count(text, "github.com/metacubex/quic-go.(*Transport).listen")
+}
+
+func TestMihomoTuicClosesUDPSocketAndGoroutines(t *testing.T) {
+	certPEM, keyPEM := testSelfSignedPEM(t)
+	const testUUID = "11111111-2222-3333-4444-555555555555"
+	const testPass = "tuic-test-pass"
+	const testToken = "tuic-v4-test-token"
+
+	lis, err := mtuicsrv.New(mlc.TuicServer{
+		Enable:      true,
+		Listen:      "127.0.0.1:0",
+		Users:       map[string]string{testUUID: testPass},
+		Token:       []string{testToken},
+		Certificate: certPEM,
+		PrivateKey:  keyPEM,
+		ALPN:        []string{"h3"},
+	}, &net.ListenConfig{}, noopMihomoTunnel{})
+	if err != nil {
+		t.Fatalf("start local tuic server: %v", err)
+	}
+	defer lis.Close()
+
+	udpAddr, ok := lis.AddrList()[0].(*net.UDPAddr)
+	if !ok {
+		t.Fatalf("unexpected listener addr type %T", lis.AddrList()[0])
+	}
+
+	cases := []struct {
+		name   string
+		config map[string]any
+	}{
+		{
+			name: "tuic_v5",
+			config: map[string]any{
+				"name":             "local-tuic-v5",
+				"type":             "tuic",
+				"server":           "127.0.0.1",
+				"port":             udpAddr.Port,
+				"uuid":             testUUID,
+				"password":         testPass,
+				"skip-cert-verify": true,
+				"alpn":             []any{"h3"},
+			},
+		},
+		{
+			name: "tuic_v4",
+			config: map[string]any{
+				"name":             "local-tuic-v4",
+				"type":             "tuic",
+				"server":           "127.0.0.1",
+				"port":             udpAddr.Port,
+				"token":            testToken,
+				"skip-cert-verify": true,
+				"alpn":             []any{"h3"},
+			},
+		},
+	}
+
+	// Wait for the local test server's asynchronous Serve() goroutine to initialize
+	// its own quic.Transport.listen loop so before/after deltas measure client leaks only.
+	initDeadline := time.Now().Add(time.Second)
+	for mihomoTuicClientRoutines(t) == 0 && time.Now().Before(initDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := mihomoTuicClientRoutines(t)
+			node, err := codec.NewNode(tc.config, codec.ClashYAML)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 3 {
+				batch, err := OpenBatch(context.Background(), []codec.Node{node}, Mihomo)
+				if err != nil {
+					t.Fatal(err)
+				}
+				dialer, err := batch.Dialer(node.Key)
+				if err != nil {
+					_ = batch.Close()
+					t.Fatal(err)
+				}
+				dialCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				conn, dialErr := dialer(dialCtx, "tcp", "127.0.0.1:80")
+				cancel()
+				if dialErr != nil {
+					_ = batch.Close()
+					t.Fatalf("tuic dial failed: %v", dialErr)
+				}
+				_ = conn.Close()
+				if err := batch.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runtime.GC()
+			runtime.GC()
+			deadline := time.Now().Add(2 * time.Second)
+			for mihomoTuicClientRoutines(t) > before && time.Now().Before(deadline) {
+				runtime.GC()
+				time.Sleep(25 * time.Millisecond)
+			}
+			if after := mihomoTuicClientRoutines(t); after > before {
+				t.Fatalf("mihomo %s leaked handleMessage goroutines after Batch.Close: before=%d after=%d", tc.name, before, after)
+			}
+		})
 	}
 }

@@ -19,8 +19,8 @@ import (
 )
 
 const (
-	MihomoVersion  = "1.19.34"
-	SingBoxVersion = "1.14.6"
+	MihomoVersion  = "1.19.35"
+	SingBoxVersion = "1.14.9"
 )
 
 type Core string

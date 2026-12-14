@@ -4,9 +4,12 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
+	"os"
 	"runtime"
 	"sync"
 
@@ -47,29 +50,48 @@ func (b *Batch) openMihomo(nodes []codec.Node) error {
 		}
 	}
 
-	parseOne := func(n codec.Node, options ...ma.ProxyOption) (mc.Proxy, error) {
+	parseOne := func(n codec.Node, baseDialer mc.Dialer) (mc.Proxy, io.Closer, error) {
 		config, err := codec.ClashConfig(n)
 		if err != nil {
-			return nil, sanitizeEngineError(err)
+			return nil, nil, sanitizeEngineError(err)
 		}
 		if err := validateMihomoConfig(config); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		delete(config, "tfo")
 		config["name"] = n.Key
-		if len(options) > 0 {
+		var options []ma.ProxyOption
+		var extraCloser io.Closer
+		if baseDialer != nil {
 			delete(config, "dialer-proxy")
+		}
+		if kind, _ := config["type"].(string); kind == "tuic" {
+			underlying := baseDialer
+			if underlying == nil {
+				underlying = mdialer.NewDialer()
+			}
+			tracker := &trackingPacketDialer{base: underlying}
+			options = append(options, ma.WithDialerForAPI(tracker))
+			extraCloser = tracker
+		} else if baseDialer != nil {
+			options = append(options, ma.WithDialerForAPI(baseDialer))
 		}
 		p, err := ma.ParseProxy(config, options...)
 		if err != nil {
-			return nil, sanitizeEngineError(fmt.Errorf("%s: construct Mihomo outbound: %w", n.Key, err))
+			if extraCloser != nil {
+				_ = extraCloser.Close()
+			}
+			return nil, nil, sanitizeEngineError(fmt.Errorf("%s: construct Mihomo outbound: %w", n.Key, err))
 		}
-		return p, nil
+		return p, extraCloser, nil
 	}
 
-	register := func(key string, p mc.Proxy) {
+	register := func(key string, p mc.Proxy, extraCloser io.Closer) {
 		proxies[key] = p
 		b.mihomoClosers = append(b.mihomoClosers, p)
+		if extraCloser != nil {
+			b.mihomoClosers = append(b.mihomoClosers, extraCloser)
+		}
 		b.dialers[key] = func(ctx context.Context, network, address string) (net.Conn, error) {
 			if network != "tcp" && network != "tcp4" && network != "tcp6" {
 				return nil, fmt.Errorf("unsupported network %s", network)
@@ -85,8 +107,9 @@ func (b *Batch) openMihomo(nodes []codec.Node) error {
 	// Build dependency-free root nodes concurrently while registering them in deterministic order.
 	if len(roots) > 1 {
 		type builtRoot struct {
-			proxy mc.Proxy
-			err   error
+			proxy  mc.Proxy
+			closer io.Closer
+			err    error
 		}
 		results := make([]builtRoot, len(roots))
 		workers := min(min(runtime.GOMAXPROCS(0), 8), len(roots))
@@ -99,8 +122,8 @@ func (b *Batch) openMihomo(nodes []codec.Node) error {
 		for range workers {
 			wg.Go(func() {
 				for idx := range jobs {
-					p, err := parseOne(roots[idx])
-					results[idx] = builtRoot{proxy: p, err: err}
+					p, closer, err := parseOne(roots[idx], nil)
+					results[idx] = builtRoot{proxy: p, closer: closer, err: err}
 				}
 			})
 		}
@@ -109,15 +132,15 @@ func (b *Batch) openMihomo(nodes []codec.Node) error {
 			if results[i].err != nil {
 				b.failures[n.Key] = results[i].err
 			} else {
-				register(n.Key, results[i].proxy)
+				register(n.Key, results[i].proxy, results[i].closer)
 			}
 		}
 	} else if len(roots) == 1 {
-		p, err := parseOne(roots[0])
+		p, closer, err := parseOne(roots[0], nil)
 		if err != nil {
 			b.failures[roots[0].Key] = err
 		} else {
-			register(roots[0].Key, p)
+			register(roots[0].Key, p, closer)
 		}
 	}
 
@@ -133,19 +156,19 @@ func (b *Batch) openMihomo(nodes []codec.Node) error {
 		if len(n.Dependencies) > 1 {
 			return nil, fmt.Errorf("%s: only one dialer dependency is supported", key)
 		}
-		var options []ma.ProxyOption
+		var baseDialer mc.Dialer
 		if len(n.Dependencies) == 1 {
 			dependency, err := build(n.Dependencies[0])
 			if err != nil {
 				return nil, err
 			}
-			options = append(options, ma.WithDialerForAPI(mihomoDialer{dependency}))
+			baseDialer = mihomoDialer{dependency}
 		}
-		p, err := parseOne(n, options...)
+		p, closer, err := parseOne(n, baseDialer)
 		if err != nil {
 			return nil, err
 		}
-		register(key, p)
+		register(key, p, closer)
 		return p, nil
 	}
 	for _, n := range chained {
@@ -175,4 +198,55 @@ func (d mihomoDialer) ListenPacket(ctx context.Context, network, address string,
 		return nil, err
 	}
 	return d.proxy.ListenPacketContext(ctx, metadata)
+}
+
+// trackingPacketDialer tracks PacketConns opened by Mihomo outbounds that lack an
+// explicit Close() method (TUIC v4/v5) so Batch.Close tears down their UDP sockets
+// and QUIC transports immediately instead of leaking via the handleMessage finalizer cycle.
+type trackingPacketDialer struct {
+	base   mc.Dialer
+	mu     sync.Mutex
+	closed bool
+	conns  []net.PacketConn
+}
+
+func (d *trackingPacketDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return d.base.DialContext(ctx, network, address)
+}
+
+func (d *trackingPacketDialer) ListenPacket(ctx context.Context, network, address string, remote netip.AddrPort) (net.PacketConn, error) {
+	d.mu.Lock()
+	closed := d.closed
+	d.mu.Unlock()
+	if closed {
+		return nil, net.ErrClosed
+	}
+	pc, err := d.base.ListenPacket(ctx, network, address, remote)
+	if err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		_ = pc.Close()
+		return nil, net.ErrClosed
+	}
+	d.conns = append(d.conns, pc)
+	d.mu.Unlock()
+	return pc, nil
+}
+
+func (d *trackingPacketDialer) Close() error {
+	d.mu.Lock()
+	d.closed = true
+	conns := d.conns
+	d.conns = nil
+	d.mu.Unlock()
+	var err error
+	for _, pc := range conns {
+		if e := pc.Close(); e != nil && !errors.Is(e, os.ErrClosed) && !errors.Is(e, net.ErrClosed) {
+			err = errors.Join(err, e)
+		}
+	}
+	return err
 }
